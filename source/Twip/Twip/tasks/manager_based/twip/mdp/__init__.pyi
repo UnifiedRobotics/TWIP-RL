@@ -4,10 +4,17 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 __all__ = [
-    "joint_pos_target_l2",
+    "set_curr_param",
+    "track_lin_vel_y_quad",
+    "track_ang_vel_z_quad",
+
 ]
 
 # Forward stable MDP terms lazily, then override with environment-specific terms below.
 from isaaclab.envs.mdp import *  # noqa: F401, F403
 
-from .rewards import joint_pos_target_l2
+from .curriculum import set_curr_param
+from .rewards import (
+    track_lin_vel_y_quad,
+    track_ang_vel_z_quad
+)
