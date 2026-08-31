@@ -20,6 +20,7 @@ from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.utils.configclass import configclass
 from isaaclab.utils.noise import UniformNoiseCfg as Unoise
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR
+from isaaclab.sensors import ImuCfg
 
 from . import mdp
 
@@ -47,6 +48,7 @@ class TwipSceneCfg(InteractiveSceneCfg):
 
     # robot
     robot = TWIP_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+    imu = ImuCfg(prim_path="{ENV_REGEX_NS}/Robot/Geometry/world/chassis_link/body_link/imu_link")
 
     # lights
     dome_light = AssetBaseCfg(
@@ -96,25 +98,24 @@ class ObservationsCfg:
         """Observations for policy group."""
 
         # body orientation
-        base_lin_vel = ObsTerm(func=mdp.base_lin_vel,) #noise=Unoise(n_min=-0.1, n_max=0.1))
-        base_ang_vel = ObsTerm(func=mdp.base_ang_vel,) #noise=Unoise(n_min=-0.1, n_max=0.1))
-        projected_gravity = ObsTerm(
-            func=mdp.projected_gravity,
-            # noise=Unoise(n_min=-0.05, n_max=0.05),
-        )
+        # imu_projected_gravity = ObsTerm(func=mdp.projected_gravity, noise=Unoise(n_min=-0.001, n_max=0.001))
+        imu_angular_velocity = ObsTerm(func=mdp.imu_ang_vel, noise=Unoise(n_min=-0.001, n_max=0.001), params={"asset_cfg": SceneEntityCfg("imu")})
+        imu_linear_acceleration = ObsTerm(func=mdp.imu_lin_acc, noise=Unoise(n_min=-0.001, n_max=0.001), params={"asset_cfg": SceneEntityCfg("imu")})
+        lin_vel = ObsTerm(func=mdp.base_lin_vel, noise=Unoise(n_min=-0.001, n_max=0.001), params={"asset_cfg": SceneEntityCfg("robot")})
+        # imu_magnetometer = ObsTerm(func=mdp.imu_magnetometer, noise=Unoise(n_min=-0.001, n_max=0.001), params={"asset_cfg": SceneEntityCfg("imu")})
 
         # commands
         velocity_commands = ObsTerm(func=mdp.generated_commands, params={"command_name": "base_velocity"})
 
         # joint states
-        joint_pos = ObsTerm(func=mdp.joint_pos) #noise=Unoise(n_min=-0.01, n_max=0.01))
-        joint_vel = ObsTerm(func=mdp.joint_vel) #noise=Unoise(n_min=-1.5, n_max=1.5))
+        joint_pos = ObsTerm(func=mdp.joint_pos, noise=Unoise(n_min=-0.001, n_max=0.001))
+        joint_vel = ObsTerm(func=mdp.joint_vel, noise=Unoise(n_min=-0.001, n_max=0.001))
 
         # previous action
         actions = ObsTerm(func=mdp.last_action)
 
         def __post_init__(self) -> None:
-            self.enable_corruption = False # change to True if you want to add noise to the observations
+            self.enable_corruption = True # change to True if you want to add noise to the observations
             self.concatenate_terms = True
 
     policy: PolicyCfg = PolicyCfg()
@@ -180,7 +181,7 @@ class RewardsCfg:
         func=mdp.track_lin_vel_y_quad, weight=1.0, params={"command_name": "base_velocity", "std": 16.0}
     )
     track_ang_vel_z_quad = RewTerm(
-        func=mdp.track_ang_vel_z_quad, weight=1.2, params={"command_name": "base_velocity", "std": 16.0}
+        func=mdp.track_ang_vel_z_quad, weight=1.0, params={"command_name": "base_velocity", "std": 16.0}
     )   
 
     # -- body orientation penalties
