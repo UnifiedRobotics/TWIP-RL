@@ -8,15 +8,20 @@
 Reference: https://github.com/ros-industrial/universal_robot
 """
 
+from pathlib import Path
+
 import isaaclab.sim as sim_utils
 from isaaclab.actuators import ImplicitActuatorCfg
 from isaaclab.assets.articulation import ArticulationCfg
 
+# source/Twip/assets/twip.usd (git-lfs), relative to this file so the repo works on any machine.
+_ASSETS_DIR = Path(__file__).resolve().parents[4] / "assets"
+
 TWIP_CFG = ArticulationCfg(
 
 # Where is the USD file for this robot?
-spawn=sim_utils.UsdFileCfg(       
-    usd_path=f"/home/legion5/Projects/Twip/source/Twip/assets/twip.usd", 
+spawn=sim_utils.UsdFileCfg(
+    usd_path=str(_ASSETS_DIR / "twip.usd"),
         activate_contact_sensors=False,
         rigid_props=sim_utils.RigidBodyPropertiesCfg(
             rigid_body_enabled=True,
