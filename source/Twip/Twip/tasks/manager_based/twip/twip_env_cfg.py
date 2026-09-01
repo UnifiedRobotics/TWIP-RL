@@ -20,6 +20,7 @@ from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.utils.configclass import configclass
 from isaaclab.utils.noise import UniformNoiseCfg as Unoise
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR
+from isaaclab.sensors import ImuCfg
 
 from . import mdp
 
@@ -47,6 +48,7 @@ class TwipSceneCfg(InteractiveSceneCfg):
 
     # robot
     robot = TWIP_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+    imu = ImuCfg(prim_path="{ENV_REGEX_NS}/Robot/Geometry/world/chassis_link/body_link/imu_link")
 
     # lights
     dome_light = AssetBaseCfg(
