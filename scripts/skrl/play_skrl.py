@@ -37,6 +37,8 @@ from isaaclab_tasks.utils import (
 )
 
 import Twip.tasks  # noqa: F401
+from Twip.utils.velocity_plot import VelocityPlot
+
 with contextlib.suppress(ImportError):
     import isaaclab_tasks_experimental  # noqa: F401
 
@@ -82,6 +84,12 @@ parser.add_argument(
     help="The RL algorithm used for training the skrl agent.",
 )
 parser.add_argument("--real-time", action="store_true", default=False, help="Run in real-time, if possible.")
+parser.add_argument(
+    "--plot",
+    action="store_true",
+    default=False,
+    help="Live-plot commanded vs. estimated vs. ground-truth body velocity for environment 0 during play.",
+)
 add_launcher_args(parser)
 args_cli, hydra_args = setup_preset_cli(parser)
 
@@ -162,6 +170,11 @@ def main():
         # create isaac environment
         env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
 
+        # keep a handle to the base ManagerBasedRLEnv (before any further wrapping) so the
+        # velocity plot can read the observation manager / scene directly, independent of
+        # whichever wrappers (video, skrl) get stacked on top below.
+        base_env = env.unwrapped
+
         # convert to single-agent instance if required by the RL algorithm
         if isinstance(env.unwrapped.cfg, DirectMARLEnvCfg) and algorithm in ["ppo"]:
             from isaaclab.envs import multi_agent_to_single_agent
@@ -203,6 +216,10 @@ def main():
         obs, _ = env.reset()
         states = env.state()
         timestep = 0
+
+        # optional live plot of commanded vs. estimated vs. ground-truth body velocity (env 0)
+        vel_plot = VelocityPlot(base_env) if args_cli.plot else None
+
         # simulate environment
         try:
             while True:
@@ -216,6 +233,8 @@ def main():
                         actions = outputs[-1].get("mean_actions", outputs[0])
                     obs, _, _, _, _ = env.step(actions)
                     states = env.state()
+                if vel_plot is not None:
+                    vel_plot.update()
                 if args_cli.video:
                     timestep += 1
                     if timestep == args_cli.video_length:
@@ -226,9 +245,12 @@ def main():
                     time.sleep(sleep_time)
 
             # close the simulator
+            if vel_plot is not None:
+                vel_plot.close()
             env.close()
         except KeyboardInterrupt:
-            pass
+            if vel_plot is not None:
+                vel_plot.close()
 
 
 if __name__ == "__main__":

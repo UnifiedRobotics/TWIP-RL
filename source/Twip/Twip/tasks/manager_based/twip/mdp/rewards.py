@@ -44,4 +44,14 @@ def track_ang_vel_z_quad(
     return torch.clamp(reward, min=-1.0)
 
 
-
+def track_lin_vel_y_exp(
+    env: ManagerBasedRLEnv, std: float, command_name: str, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
+) -> torch.Tensor:
+    """Reward tracking of linear velocity commands (y axis) using exponential kernel."""
+    # extract the used quantities (to enable type-hinting)
+    asset: Articulation = env.scene[asset_cfg.name]
+    # compute the error
+    lin_vel_error = torch.square(
+        env.command_manager.get_command(command_name)[:, 1] - asset.data.root_lin_vel_b[:, 1]
+    )
+    return torch.exp(-lin_vel_error / std)

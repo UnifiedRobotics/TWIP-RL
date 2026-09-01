@@ -30,6 +30,12 @@ parser.add_argument(
 )
 parser.add_argument("--num_envs", type=int, default=None, help="Number of environments to simulate.")
 parser.add_argument("--task", type=str, default=None, help="Name of the task.")
+parser.add_argument(
+    "--plot",
+    action="store_true",
+    default=False,
+    help="Live-plot commanded vs. estimated vs. ground-truth body velocity for environment 0.",
+)
 # append AppLauncher cli args
 add_launcher_args(parser)
 # simple agents should open Kit visualizer by default
@@ -38,6 +44,7 @@ args_cli, hydra_args = setup_preset_cli(parser)
 sys.argv = [sys.argv[0]] + hydra_args
 
 import Twip.tasks  # noqa: F401
+from Twip.utils.velocity_plot import VelocityPlot
 
 
 def main():
@@ -63,19 +70,31 @@ def main():
         print(f"[INFO]: Gym action space: {env.action_space}")
         # reset environment
         env.reset()
+
+        # optional live plot of commanded vs. estimated vs. ground-truth body velocity (env 0)
+        vel_plot = VelocityPlot(env.unwrapped) if args_cli.plot else None
+
         # simulate environment
         sim = env.unwrapped.sim
-        while True:
-            if sim.visualizers:
-                # visualizer mode: run until the visualizer window is closed
-                if not any(v.is_running() and not v.is_closed for v in sim.visualizers):
-                    break
-            # run everything in inference mode
-            with torch.inference_mode():
-                # sample actions from -1 to 1
-                actions = 2 * torch.rand(env.action_space.shape, device=env.unwrapped.device) - 1
-                # apply actions
-                env.step(actions)
+        try:
+            while True:
+                if sim.visualizers:
+                    # visualizer mode: run until the visualizer window is closed
+                    if not any(v.is_running() and not v.is_closed for v in sim.visualizers):
+                        break
+                # run everything in inference mode
+                with torch.inference_mode():
+                    # sample actions from -1 to 1
+                    actions = 2 * torch.rand(env.action_space.shape, device=env.unwrapped.device) - 1
+                    # apply actions
+                    env.step(actions)
+                if vel_plot is not None:
+                    vel_plot.update()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if vel_plot is not None:
+                vel_plot.close()
 
         # close the simulator
         env.close()

@@ -83,7 +83,7 @@ class CommandsCfg:
         debug_vis=True,
         ranges=mdp.UniformVelocityCommandCfg.Ranges(
             lin_vel_x=(0.0, 0.0), 
-            lin_vel_y=(-0.5, 0.5), 
+            lin_vel_y=(0.0, 0.0), 
             ang_vel_z=(0.0, 0.0), 
         ),
     )
@@ -98,11 +98,20 @@ class ObservationsCfg:
         """Observations for policy group."""
 
         # body orientation
-        # imu_projected_gravity = ObsTerm(func=mdp.projected_gravity, noise=Unoise(n_min=-0.001, n_max=0.001))
         imu_angular_velocity = ObsTerm(func=mdp.imu_ang_vel, noise=Unoise(n_min=-0.001, n_max=0.001), params={"asset_cfg": SceneEntityCfg("imu")})
         imu_linear_acceleration = ObsTerm(func=mdp.imu_lin_acc, noise=Unoise(n_min=-0.001, n_max=0.001), params={"asset_cfg": SceneEntityCfg("imu")})
-        lin_vel = ObsTerm(func=mdp.base_lin_vel, noise=Unoise(n_min=-0.001, n_max=0.001), params={"asset_cfg": SceneEntityCfg("robot")})
-        # imu_magnetometer = ObsTerm(func=mdp.imu_magnetometer, noise=Unoise(n_min=-0.001, n_max=0.001), params={"asset_cfg": SceneEntityCfg("imu")})
+
+        # lin_vel = ObsTerm(func=mdp.base_lin_vel, noise=Unoise(n_min=-0.001, n_max=0.001), params={"asset_cfg": SceneEntityCfg("robot")})
+
+        lin_vel = ObsTerm(
+            func=mdp.kalman_body_lin_vel,
+            noise=Unoise(n_min=-0.001, n_max=0.001),
+            params={
+                "asset_cfg": SceneEntityCfg("robot", joint_names=["left_wheel_joint", "right_wheel_joint"]),
+                "imu_cfg": SceneEntityCfg("imu"),
+                "wheel_radius": 0.05,
+            },
+        )
 
         # commands
         velocity_commands = ObsTerm(func=mdp.generated_commands, params={"command_name": "base_velocity"})
@@ -165,7 +174,7 @@ class EventCfg:
         func=mdp.reset_joints_by_scale,
         mode="reset",
         params={
-            "position_range": (0.0, 0.2),
+            "position_range": (-0.2, 0.2),
             "velocity_range": (0.0, 0.0),
         },
     )
@@ -177,11 +186,11 @@ class RewardsCfg:
     """Reward terms for the MDP."""
 
     # -- task
-    track_lin_vel_y_quad = RewTerm(
-        func=mdp.track_lin_vel_y_quad, weight=1.0, params={"command_name": "base_velocity", "std": 16.0}
+    track_lin_vel_y = RewTerm(
+        func=mdp.track_lin_vel_y_exp, weight=1.0, params={"command_name": "base_velocity", "std": math.pow(0.2, 2)}
     )
-    track_ang_vel_z_quad = RewTerm(
-        func=mdp.track_ang_vel_z_quad, weight=1.0, params={"command_name": "base_velocity", "std": 16.0}
+    track_ang_vel_z = RewTerm(
+        func=mdp.track_ang_vel_z_exp, weight=1.2, params={"command_name": "base_velocity", "std": math.pow(0.2, 2)}
     )   
 
     # -- body orientation penalties
@@ -195,9 +204,36 @@ class RewardsCfg:
     terminated = RewTerm(func=mdp.is_terminated, weight=-50.0)
 
 
+CURRICULUM_LIN_VEL_Y_INCREMENT = 0.2
+CURRICULUM_LIN_VEL_Y_MAX = 1.0
+CURRICULUM_STEPS_PER_STAGE = 20000
+
 @configclass
 class CurriculumCfg:
-    """Curriculum terms for the MDP."""
+    """Curriculum terms for the MDP.
+
+    Ramps the commanded forward-velocity range out by ``CURRICULUM_LIN_VEL_Y_INCREMENT``
+    every ``CURRICULUM_STEPS_PER_STAGE`` steps, up to +/- ``CURRICULUM_LIN_VEL_Y_MAX``.
+    """
+
+    # num_stages = round(CURRICULUM_LIN_VEL_Y_MAX / CURRICULUM_LIN_VEL_Y_INCREMENT)
+
+    # for stage in range(num_stages):
+    #     limit = round(CURRICULUM_LIN_VEL_Y_INCREMENT * (stage + 1), 2)
+
+    #     locals()[f"command_stage_{stage + 1}"] = CurrTerm(
+    #         func=mdp.modify_term_cfg,
+    #         params={
+    #             "address": "commands.base_velocity.ranges.lin_vel_y",
+    #             "modify_fn": mdp.set_curr_param,
+    #             "modify_params": {
+    #                 "value": (-limit, limit),
+    #                 "start_step": stage * CURRICULUM_STEPS_PER_STAGE,
+    #             },
+    #         },
+    #     )
+
+    # del num_stages, stage, limit
 
     command_stage_1 = CurrTerm(
         func=mdp.modify_term_cfg,
@@ -205,50 +241,12 @@ class CurriculumCfg:
             "address": "commands.base_velocity.ranges.lin_vel_y",
             "modify_fn": mdp.set_curr_param,
             "modify_params": {
-                "value": (-0.25, 0.25),
-                "start_step": 0,
-            },
-        },
-    )
-
-    command_stage_2 = CurrTerm(
-        func=mdp.modify_term_cfg,
-        params={
-            "address": "commands.base_velocity.ranges.lin_vel_y",
-            "modify_fn": mdp.set_curr_param,
-            "modify_params": {
                 "value": (-0.5, 0.5),
-                "start_step": 10000,
-            },
-        },
+                "start_step": 0
+            }
+        }
     )
-
-    command_stage_3 = CurrTerm(
-        func=mdp.modify_term_cfg,
-        params={
-            "address": "commands.base_velocity.ranges.lin_vel_y",
-            "modify_fn": mdp.set_curr_param,
-            "modify_params": {
-                "value": (-0.75, 0.75),
-                "start_step": 20000,
-            },
-        },
-    )
-
-    command_stage_4 = CurrTerm(
-        func=mdp.modify_term_cfg,
-        params={
-            "address": "commands.base_velocity.ranges.lin_vel_y",
-            "modify_fn": mdp.set_curr_param,
-            "modify_params": {
-                "value": (-1.0, 1.0),
-                "start_step": 30000,
-            },
-        },
-    )
-
-
-
+  
 
 
 ##
@@ -268,7 +266,7 @@ class TwipEnvCfg(ManagerBasedRLEnvCfg):
     terminations = TerminationsCfg()
     events = EventCfg()
     rewards = RewardsCfg()
-    # curriculum = CurriculumCfg()
+    curriculum = CurriculumCfg()
 
     # Post initialization
     def __post_init__(self) -> None:
@@ -295,4 +293,5 @@ class TwipEnvCfg_PLAY(TwipEnvCfg):
         self.observations.policy.enable_corruption = False
 
         # Commands available during play
-        self.commands.base_velocity.ranges.lin_vel_y = (-1.0, 1.0)
+        self.curriculum = None
+        self.commands.base_velocity.ranges.lin_vel_y = (-0.5, 0.5)
