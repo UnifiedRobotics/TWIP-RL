@@ -5,12 +5,17 @@
 
 __all__ = [
     "set_curr_param",
+
     "track_lin_vel_y_quad",
     "track_ang_vel_z_quad",
     "track_lin_vel_y_exp",
+
     "ImuOrientationEstimator",
     "WheelImuVelocityKalmanFilter",
     "kalman_body_lin_vel",
+    
+    "TwipVelocityCommand",
+    "TwipVelocityCommandCfg",
 ]
 
 # Forward stable MDP terms lazily, then override with environment-specific terms below.
@@ -29,3 +34,6 @@ from .observations import (
     WheelImuVelocityKalmanFilter,
     kalman_body_lin_vel,
 )
+
+from .commands import TwipVelocityCommandCfg
+from .velocity_command import TwipVelocityCommand

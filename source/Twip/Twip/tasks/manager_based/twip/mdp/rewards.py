@@ -54,4 +54,4 @@ def track_lin_vel_y_exp(
     lin_vel_error = torch.square(
         env.command_manager.get_command(command_name)[:, 1] - asset.data.root_lin_vel_b[:, 1]
     )
-    return torch.exp(-lin_vel_error / std)
+    return torch.exp(-lin_vel_error / std**2)

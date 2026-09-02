@@ -76,15 +76,15 @@ class ActionsCfg:
 class CommandsCfg:
     """Command terms for the MDP."""
 
-    base_velocity = mdp.UniformVelocityCommandCfg(
+    base_velocity = mdp.TwipVelocityCommandCfg(
         asset_name="robot",
         resampling_time_range=(10.0, 10.0),
         rel_standing_envs=0.02,
         debug_vis=True,
-        ranges=mdp.UniformVelocityCommandCfg.Ranges(
-            lin_vel_x=(0.0, 0.0), 
-            lin_vel_y=(0.0, 0.0), 
-            ang_vel_z=(0.0, 0.0), 
+        ranges=mdp.TwipVelocityCommandCfg.Ranges(
+            lin_vel_x=(0.0, 0.0),
+            lin_vel_y=(0.0, 0.0),
+            ang_vel_z=(0.0, 0.0),
         ),
     )
 
@@ -141,7 +141,7 @@ class TerminationsCfg:
         func=mdp.bad_orientation,
         params={
             "asset_cfg": SceneEntityCfg("robot"),
-            "limit_angle": math.radians(35.0),
+            "limit_angle": math.radians(40.0),
         },
     )
 
@@ -187,10 +187,10 @@ class RewardsCfg:
 
     # -- task
     track_lin_vel_y = RewTerm(
-        func=mdp.track_lin_vel_y_exp, weight=1.0, params={"command_name": "base_velocity", "std": math.pow(0.2, 2)}
+        func=mdp.track_lin_vel_y_exp, weight=1.0, params={"command_name": "base_velocity", "std": 0.2}
     )
     track_ang_vel_z = RewTerm(
-        func=mdp.track_ang_vel_z_exp, weight=1.2, params={"command_name": "base_velocity", "std": math.pow(0.2, 2)}
+        func=mdp.track_ang_vel_z_exp, weight=1.0, params={"command_name": "base_velocity", "std": 0.2}
     )   
 
     # -- body orientation penalties
@@ -204,48 +204,34 @@ class RewardsCfg:
     terminated = RewTerm(func=mdp.is_terminated, weight=-50.0)
 
 
-CURRICULUM_LIN_VEL_Y_INCREMENT = 0.2
-CURRICULUM_LIN_VEL_Y_MAX = 1.0
-CURRICULUM_STEPS_PER_STAGE = 20000
-
 @configclass
 class CurriculumCfg:
-    """Curriculum terms for the MDP.
+    """Curriculum terms for the MDP."""
 
-    Ramps the commanded forward-velocity range out by ``CURRICULUM_LIN_VEL_Y_INCREMENT``
-    every ``CURRICULUM_STEPS_PER_STAGE`` steps, up to +/- ``CURRICULUM_LIN_VEL_Y_MAX``.
-    """
-
-    # num_stages = round(CURRICULUM_LIN_VEL_Y_MAX / CURRICULUM_LIN_VEL_Y_INCREMENT)
-
-    # for stage in range(num_stages):
-    #     limit = round(CURRICULUM_LIN_VEL_Y_INCREMENT * (stage + 1), 2)
-
-    #     locals()[f"command_stage_{stage + 1}"] = CurrTerm(
-    #         func=mdp.modify_term_cfg,
-    #         params={
-    #             "address": "commands.base_velocity.ranges.lin_vel_y",
-    #             "modify_fn": mdp.set_curr_param,
-    #             "modify_params": {
-    #                 "value": (-limit, limit),
-    #                 "start_step": stage * CURRICULUM_STEPS_PER_STAGE,
-    #             },
-    #         },
-    #     )
-
-    # del num_stages, stage, limit
-
-    command_stage_1 = CurrTerm(
+    vel_command_stage_1 = CurrTerm(
         func=mdp.modify_term_cfg,
         params={
             "address": "commands.base_velocity.ranges.lin_vel_y",
             "modify_fn": mdp.set_curr_param,
             "modify_params": {
-                "value": (-0.5, 0.5),
+                "value": (-0.8, 0.8),
                 "start_step": 0
             }
         }
     )
+
+    ang_command_stage_1 = CurrTerm(
+        func=mdp.modify_term_cfg,
+        params={
+            "address": "commands.base_velocity.ranges.ang_vel_z",
+            "modify_fn": mdp.set_curr_param,
+            "modify_params": {
+                "value": (-2.0, 2.0),
+                "start_step": 0
+            }
+        }
+    )
+
   
 
 
@@ -287,11 +273,15 @@ class TwipEnvCfg_PLAY(TwipEnvCfg):
         # post init of parent
         super().__post_init__()
         # make a smaller scene for play
-        self.scene.num_envs = 4
+        self.scene.num_envs = 1
         self.scene.env_spacing = 2.0
         # disable randomization for play
         self.observations.policy.enable_corruption = False
 
         # Commands available during play
         self.curriculum = None
-        self.commands.base_velocity.ranges.lin_vel_y = (-0.5, 0.5)
+        self.commands.base_velocity.ranges.lin_vel_y = (-0.8, 0.8)
+        self.commands.base_velocity.ranges.ang_vel_z = (-2.0, 2.0)
+
+        # run indefinitely during play: disable the time-out termination
+        self.terminations.time_out = None
