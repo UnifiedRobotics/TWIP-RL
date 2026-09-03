@@ -1,0 +1,54 @@
+# Build/run from the repo root:
+#   docker compose -f docker/docker-compose.yaml build
+#   docker compose -f docker/docker-compose.yaml run --rm twip-rl
+#
+# For a GUI window (e.g. `play.py --viz kit`), add the X11 overlay:
+#   xhost +local:root   # run once per host session, allows the container to open windows
+#   docker compose -f docker/docker-compose.yaml -f docker/x11.yaml run --rm twip-rl
+
+services:
+  twip-rl:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        ISAACSIM_VERSION: "6.0.1.0"
+        ISAACLAB_REF: "v3.0.0-beta2.patch1"
+    image: twip-rl:latest
+    container_name: twip-rl
+    network_mode: host
+    stdin_open: true
+    tty: true
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    volumes:
+      # Training outputs (checkpoints, TensorBoard logs) persist on the host,
+      # independent of the container's lifecycle.
+      - type: bind
+        source: ../logs
+        target: /workspace/twip-rl/logs
+      # Isaac Sim's own runtime caches (shader/kernel compilation, Omniverse config) —
+      # first launch per container is much faster if these survive across recreations.
+      - type: volume
+        source: isaac-cache-ov
+        target: /root/.cache/ov
+      - type: volume
+        source: isaac-cache-gl
+        target: /root/.cache/nvidia/GLCache
+      - type: volume
+        source: isaac-cache-compute
+        target: /root/.nv/ComputeCache
+      - type: volume
+        source: isaac-logs
+        target: /root/.nvidia-omniverse/logs
+
+volumes:
+  isaac-cache-ov:
+  isaac-cache-gl:
+  isaac-cache-compute:
+  isaac-logs:
