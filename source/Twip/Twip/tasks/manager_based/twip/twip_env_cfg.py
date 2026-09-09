@@ -48,7 +48,7 @@ class TwipSceneCfg(InteractiveSceneCfg):
 
     # robot
     robot = TWIP_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
-    imu = ImuCfg(prim_path="{ENV_REGEX_NS}/Robot/Geometry/world/chassis_link/body_link/imu_link")
+    imu = ImuCfg(prim_path="{ENV_REGEX_NS}/Robot/Geometry/base_link/chassis_link/body_link/imu_link")
 
     # lights
     dome_light = AssetBaseCfg(
@@ -148,7 +148,129 @@ class TerminationsCfg:
 
 @configclass
 class EventCfg:
-    """Configuration for events."""
+    """Configuration for events.
+
+    The "startup" terms below implement domain randomization (DR) to help bridge the
+    sim-to-real gap: each of the parallel envs is given its own, independently sampled
+    set of physical properties (friction, mass, center of mass, inertia, actuator/joint
+    characteristics) once at construction time, so a single policy is trained across a
+    whole distribution of slightly different "robots" instead of one nominal one.
+
+    Body names (from ``twip.usd`` / ``base.usda``): ``chassis_link`` (articulation root,
+    holds the two wheels), ``body_link`` (the fixed-to-chassis pendulum torso carrying the
+    battery/electronics -- dominates the balance dynamics), ``left_wheel_link`` /
+    ``right_wheel_link`` (the two driven wheels).
+    """
+
+    # -- startup: contact friction --
+
+    physics_material = EventTerm(
+        func=mdp.randomize_rigid_body_material,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names=".*"),
+            # Covers a range of indoor floor surfaces (e.g. low-friction tile/laminate
+            # up to high-friction carpet). The wheels are what actually contact the
+            # ground, but assigning to all bodies is harmless and also covers the rare
+            # case where the pendulum tips and grazes the floor before termination.
+            "static_friction_range": (0.4, 1.2),
+            "dynamic_friction_range": (0.3, 1.0),
+            "restitution_range": (0.0, 0.05),
+            "num_buckets": 64,
+        },
+    )
+
+    # -- startup: mass / inertia --
+
+    randomize_body_mass = EventTerm(
+        func=mdp.randomize_rigid_body_mass,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names=["chassis_link", "body_link"]),
+            # +/-20% multiplicative, e.g. an unmodeled battery/payload or manufacturing
+            # tolerance. These bodies dominate the inverted-pendulum dynamics.
+            "mass_distribution_params": (0.8, 1.2),
+            "operation": "scale",
+            "distribution": "uniform",
+            # Inertia is randomized independently below (decorrelated from mass), so
+            # skip the automatic mass-ratio inertia rescale here.
+            "recompute_inertia": False,
+        },
+    )
+
+    randomize_wheel_mass = EventTerm(
+        func=mdp.randomize_rigid_body_mass,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names=["left_wheel_link", "right_wheel_link"]),
+            "mass_distribution_params": (0.85, 1.15),
+            "operation": "scale",
+            "distribution": "uniform",
+            "recompute_inertia": False,
+        },
+    )
+
+    randomize_body_inertia = EventTerm(
+        func=mdp.randomize_rigid_body_inertia,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg(
+                "robot", body_names=["chassis_link", "body_link", "left_wheel_link", "right_wheel_link"]
+            ),
+            # Independent +/-25% on the diagonal inertia terms: captures uncertainty in
+            # mass *distribution* (not just total mass), e.g. where the battery actually
+            # sits inside body_link.
+            "inertia_distribution_params": (0.75, 1.25),
+            "operation": "scale",
+            "diagonal_only": True,
+        },
+    )
+
+    randomize_body_com = EventTerm(
+        func=mdp.randomize_rigid_body_com,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names="body_link"),
+            # Small offset of the pendulum's center of mass -- changes its effective
+            # length and thus the balance controller's required gain. This is one of
+            # the single biggest sim-to-real levers for a TWIP.
+            "com_range": {"x": (-0.01, 0.01), "y": (-0.01, 0.01), "z": (-0.015, 0.015)},
+        },
+    )
+
+    # -- startup: actuation --
+
+    randomize_actuator_gains = EventTerm(
+        func=mdp.randomize_actuator_gains,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", joint_names=["left_wheel_joint", "right_wheel_joint"]),
+            # The wheel actuators are velocity-controlled (stiffness=0); damping acts as
+            # the effective velocity-tracking gain, which varies with motor/driver/
+            # gearbox characteristics on real hardware.
+            "damping_distribution_params": (0.7, 1.3),
+            "operation": "scale",
+            "distribution": "uniform",
+        },
+    )
+
+    randomize_wheel_joint_params = EventTerm(
+        func=mdp.randomize_joint_parameters,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", joint_names=["left_wheel_joint", "right_wheel_joint"]),
+            # Dry (Coulomb) joint friction and armature (reflected rotor inertia) are
+            # both unmodeled by default and are dominated by gearbox/motor choice on the
+            # real robot. These starting ranges are a reasonable placeholder -- tighten
+            # them with real system-identification data once available.
+            "friction_distribution_params": (0.0, 0.05),
+            "armature_distribution_params": (0.0001, 0.001),
+            "operation": "abs",
+            "distribution": "uniform",
+        },
+    )
+
+    # -- reset --
 
     reset_base = EventTerm(
         func=mdp.reset_root_state_uniform,
@@ -156,8 +278,8 @@ class EventCfg:
         params={
             "asset_cfg": SceneEntityCfg("robot"),
             "pose_range": {
-                "x": (-0.1, 0.1), 
-                "y": (-0.1, 0.1), 
+                "x": (-0.1, 0.1),
+                "y": (-0.1, 0.1),
                 "yaw": (-math.pi, math.pi)},
             "velocity_range": {
                 "x": (0.0, 0.0),
@@ -179,6 +301,20 @@ class EventCfg:
         },
     )
 
+    # -- interval: random disturbances during an episode --
+
+    push_robot = EventTerm(
+        func=mdp.push_by_setting_velocity,
+        mode="interval",
+        interval_range_s=(4.0, 8.0),
+        params={
+            # Small random bumps (uneven floor, cable snag, being nudged) on top of the
+            # balance task -- encourages robustness rather than overfitting to a
+            # perfectly smooth, undisturbed simulation.
+            "velocity_range": {"x": (-0.1, 0.1), "y": (-0.15, 0.15), "yaw": (-0.3, 0.3)},
+        },
+    )
+
 
 
 @configclass
@@ -187,18 +323,18 @@ class RewardsCfg:
 
     # -- task
     track_lin_vel_y = RewTerm(
-        func=mdp.track_lin_vel_y_exp, weight=1.0, params={"command_name": "base_velocity", "std": 0.2}
+        func=mdp.track_lin_vel_y_exp, weight=1.0, params={"command_name": "base_velocity", "std": 0.3}
     )
     track_ang_vel_z = RewTerm(
-        func=mdp.track_ang_vel_z_exp, weight=1.0, params={"command_name": "base_velocity", "std": 0.2}
+        func=mdp.track_ang_vel_z_exp, weight=1.0, params={"command_name": "base_velocity", "std": 0.5}
     )   
 
     # -- body orientation penalties
     flat_orientation_l2 = RewTerm(func=mdp.flat_orientation_l2, weight=-1.0e-5)
 
     # -- joint penalties
-    dof_acc_l2 = RewTerm(func=mdp.joint_acc_l2, weight=-1.0e-5)
-    action_rate_l2 = RewTerm(func=mdp.action_rate_l2, weight=-5.0e-3)
+    # dof_acc_l2 = RewTerm(func=mdp.joint_acc_l2, weight=-1.0e-5)
+    action_rate_l2 = RewTerm(func=mdp.action_rate_l2, weight=-5.0e-4)
 
     # -- termination penalties
     terminated = RewTerm(func=mdp.is_terminated, weight=-50.0)
@@ -214,7 +350,7 @@ class CurriculumCfg:
             "address": "commands.base_velocity.ranges.lin_vel_y",
             "modify_fn": mdp.set_curr_param,
             "modify_params": {
-                "value": (-0.8, 0.8),
+                "value": (-1.0, 1.0),
                 "start_step": 0
             }
         }
@@ -277,10 +413,13 @@ class TwipEnvCfg_PLAY(TwipEnvCfg):
         self.scene.env_spacing = 2.0
         # disable randomization for play
         self.observations.policy.enable_corruption = False
+        # remove random pushes; keep the startup mass/friction/etc. DR so play still
+        # exercises a randomly sampled physical instance of the robot
+        self.events.push_robot = None
 
         # Commands available during play
         self.curriculum = None
-        self.commands.base_velocity.ranges.lin_vel_y = (-0.8, 0.8)
+        self.commands.base_velocity.ranges.lin_vel_y = (-1.0, 1.0)
         self.commands.base_velocity.ranges.ang_vel_z = (-2.0, 2.0)
 
         # run indefinitely during play: disable the time-out termination

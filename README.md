@@ -44,6 +44,8 @@ Two gym tasks are registered (`source/Twip/Twip/tasks/manager_based/twip/__init_
 
 Both use the PPO agent config at `source/Twip/Twip/tasks/manager_based/twip/agents/skrl_ppo_cfg.yaml`.
 
+
+
 ### Train
 
 ```bash
@@ -78,6 +80,13 @@ Kalman-estimated vs. simulator-ground-truth forward velocity and yaw rate:
 
 ```bash
 python scripts/skrl/play_skrl.py --task Twip-Locomotion-Play --num_envs 4 --plot
+```
+
+
+### Play with lidar export to ROS2
+
+```bash
+python scripts/skrl/play_lidar.py --task=Twip-Locomotion-Play --viz=kit --checkpoint=logs/skrl/twip/2026-09-04_13-15-40_ppo_torch/checkpoints/best_agent.pt --lidar_config=Example_Rotary
 ```
 
 ### Sanity-check agents
