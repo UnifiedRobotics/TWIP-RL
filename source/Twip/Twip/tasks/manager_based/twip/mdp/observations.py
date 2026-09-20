@@ -135,6 +135,23 @@ class ImuOrientationEstimator:
 
         return accel_b + gravity_b
 
+    def tilt_angle(self) -> torch.Tensor:
+        """Angle (radians, per env) between the body's "up" axis and world-up, derived
+        from this estimator's own on-line orientation estimate.
+
+        Matches ``isaaclab.envs.mdp.terminations.bad_orientation``'s exact formula
+        (``acos(-projected_gravity_b.z).abs()``), but sourced from ``q_wb`` here instead
+        of simulator ground truth -- consistent with this class never using privileged
+        state. Intended for callers (e.g. the standalone deployment scripts, which have
+        no ``ManagerBasedRLEnv`` to auto-reset on a fall) to detect a fall themselves and
+        call :meth:`reset` -- see ``kalman_body_lin_vel`` below for the gym-based
+        equivalent, which resets on every ``episode_length_buf == 0``.
+        """
+
+        gravity_dir_w = self.gravity_dir_w.unsqueeze(0).expand(self.num_envs, -1)
+        projected_gravity_b = math_utils.quat_apply_inverse(self.q_wb, gravity_dir_w)
+        return torch.acos(-projected_gravity_b[:, 2]).abs()
+
     def step_orientation(self, accel_b: torch.Tensor, gyro_b: torch.Tensor, dt: float) -> torch.Tensor:
         """Advance the orientation estimate by one control step and return the
         gravity-compensated (kinematic) body-frame linear acceleration.
@@ -318,6 +335,16 @@ def _get_kalman_filter(
         setattr(env, attr_name, kf)
 
     return kf
+
+
+def get_kalman_filter(env: ManagerBasedEnv, cache_key: str) -> WheelImuVelocityKalmanFilter | None:
+    """Read-only lookup of the Kalman filter `kalman_body_lin_vel` lazily creates and caches on
+    `env` (as `_wheel_imu_kalman_filter__<cache_key>`), for any ROS bridge that needs the same
+    orientation/velocity estimate (e.g. `Twip.utils.ros_odom.OdomPublisher`) without duplicating
+    that attribute-name convention or triggering creation itself. Returns None before the
+    observation term has run at least once (e.g. before the first `env.reset()`).
+    """
+    return getattr(env, f"_wheel_imu_kalman_filter__{cache_key}", None)
 
 
 def kalman_body_lin_vel(

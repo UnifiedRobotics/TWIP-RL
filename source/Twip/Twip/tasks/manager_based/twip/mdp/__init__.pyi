@@ -13,7 +13,8 @@ __all__ = [
     "ImuOrientationEstimator",
     "WheelImuVelocityKalmanFilter",
     "kalman_body_lin_vel",
-    
+    "get_kalman_filter",
+
     "TwipVelocityCommand",
     "TwipVelocityCommandCfg",
 ]
@@ -33,6 +34,7 @@ from .observations import (
     ImuOrientationEstimator,
     WheelImuVelocityKalmanFilter,
     kalman_body_lin_vel,
+    get_kalman_filter,
 )
 
 from .commands import TwipVelocityCommandCfg

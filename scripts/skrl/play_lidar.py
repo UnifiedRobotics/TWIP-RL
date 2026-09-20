@@ -393,6 +393,26 @@ def main():
 
         carb.settings.get_settings().set_bool("/exts/isaacsim.core.throttling/enable_async", False)
 
+        # Tell IsaacLab this run has an RTX sensor, even though our lidar bypasses IsaacLab's own
+        # Camera class entirely (IsaacLab has no native RTX-lidar sensor type). ManagerBasedEnv /
+        # ManagerBasedRLEnv gate their reset-time RTX catch-up rendering (extra sim.render() calls
+        # after a reset, and waiting for RTX assets to finish loading) on self.has_rtx_sensors,
+        # which is read from this exact setting once during gym.make() and cached for the life of
+        # the env (isaaclab.envs.manager_based_env.ManagerBasedEnv.__init__). IsaacLab's own Camera
+        # class sets this same flag during its own __init__ for the same reason (see
+        # isaaclab.sensors.camera.camera.Camera.__init__: "must be set pre-sim.reset() because
+        # SimulationContext.is_rendering and several env classes read it before the renderer's
+        # __init__ runs"). Without it, every reset -- including the automatic per-environment reset
+        # ManagerBasedRLEnv.step() runs when an episode terminates (e.g. this self-balancing Twip
+        # falling over well before its 20s episode_length_s cap) -- teleports the robot with no
+        # compensating re-render, and the RTX lidar's render product/writer pipeline never
+        # recovers: it streams a handful of messages, then goes silent. Must be set before
+        # gym.make() below -- setting it later (e.g. in _attach_lidar(), which only runs after the
+        # env already exists) is too late, since has_rtx_sensors has already been cached by then.
+        from isaaclab.app.settings_manager import get_settings_manager
+
+        get_settings_manager().set_bool("/isaaclab/render/rtx_sensors", True)
+
         if args_cli.ml_framework.startswith("torch"):
             from skrl.utils.runner.torch import Runner
         elif args_cli.ml_framework.startswith("jax"):
@@ -407,6 +427,13 @@ def main():
         # override configurations with non-hydra CLI arguments
         env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else env_cfg.scene.num_envs
         env_cfg.sim.device = args_cli.device if args_cli.device is not None else env_cfg.sim.device
+
+        # Even with has_rtx_sensors marked True above, IsaacLab's default num_rerenders_on_reset
+        # is 0 (ManagerBasedEnvCfg.num_rerenders_on_reset), which skips the reset-time re-render
+        # loops entirely (both the one-off env.reset() and every automatic per-episode reset in
+        # ManagerBasedRLEnv.step()). A couple of extra render passes after each reset is what
+        # actually lets the RTX lidar's render product catch up to the teleported robot pose.
+        env_cfg.num_rerenders_on_reset = 2
 
         if env_cfg.scene.num_envs != 1:
             print(
@@ -461,9 +488,7 @@ def main():
         # (video, skrl) get stacked on top below.
         base_env = env.unwrapped
 
-        # RTX lidar -> /point_cloud. Created here, right after the scene exists but *before* the
-        # checkpoint loads and env.reset() runs, so IsaacLab's RTX texture warm-up (now that
-        # /isaaclab/render/rtx_sensors is set, see _attach_lidar) actually covers it.
+        # RTX lidar -> /point_cloud
         lidar_handles = _attach_lidar(base_env, args_cli.lidar_config)
         print(f"[INFO] RTX lidar ({args_cli.lidar_config}) publishing PointCloud2 on /point_cloud")
         print("[INFO] In rviz2: set Fixed Frame to 'lidar_link' and add a PointCloud2 display on /point_cloud.")

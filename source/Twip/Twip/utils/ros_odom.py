@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import torch
@@ -12,16 +13,28 @@ import torch
 import isaaclab.utils.math as math_utils
 
 if TYPE_CHECKING:
-    from isaaclab.envs import ManagerBasedRLEnv
+    from Twip.tasks.manager_based.twip.mdp.observations import WheelImuVelocityKalmanFilter
+
+# The sim/policy body frame convention is X=lateral (wheel axle), Y=forward, Z=up -- not
+# REP-103 (X=forward). ROS's `base_link` is defined in urdf/robot_core.xacro as a bare virtual
+# root, related to `chassis_link` (which *is* in the native sim convention) by a fixed
+# `chassis_joint` with `rpy="0 0 <CHASSIS_YAW_OFFSET_RAD>"`. This constant must always match
+# that xacro value exactly -- it's what lets this publisher re-express the sim's native-frame
+# orientation (`kf.q_wb`) as `base_link`'s REP-103-facing orientation before publishing.
+#
+# Sign is genuinely ambiguous without empirical testing (see the plan / xacro comment): verify
+# by commanding a small sustained +linear.x via /cmd_vel and confirming in rviz2 that
+# base_link's drawn +X axis points the direction the robot actually drives; flip the sign here
+# *and* in the xacro together if not.
+CHASSIS_YAW_OFFSET_RAD = math.pi / 2
 
 
 class OdomPublisher:
     """Publishes ``nav_msgs/Odometry`` + broadcasts ``odom -> base_link`` TF from the same
-    wheel+IMU Kalman filter already computed for the policy's own observations (see
-    ``mdp.kalman_body_lin_vel`` / ``mdp.observations._get_kalman_filter``, which caches the
-    filter on the env as ``env._wheel_imu_kalman_filter__<cache_key>``). Nothing is
-    recomputed -- this just reads that filter's state each step, so it must be called only
-    after the observation manager has already run at least once (i.e. after ``env.reset()``).
+    wheel+IMU Kalman filter/orientation estimate already computed elsewhere (the policy's own
+    observations in the gym-based scripts via ``mdp.kalman_body_lin_vel``, or the standalone
+    launcher's own instance -- see ``mdp.observations.get_kalman_filter`` for the gym-based
+    lookup). Nothing is recomputed here -- this just reads the given filter's current state.
 
     Body-frame forward speed (index 0 of the filter's state, see ``WheelImuVelocityKalmanFilter``)
     is projected into world-frame (x, y) using a **yaw-only** rotation of the filter's estimated
@@ -29,8 +42,9 @@ class OdomPublisher:
     part of normal balancing, and rotating by the full orientation would project part of the
     forward speed onto world Z, shrinking the XY component by roughly cos(pitch): a systematic,
     acceleration-correlated odometry error rather than ordinary drift. The full orientation is
-    still used for the published pose/TF orientation field, which should reflect the robot's
-    real (pitched) attitude.
+    still used for the published pose/TF orientation field (after the fixed
+    ``CHASSIS_YAW_OFFSET_RAD`` correction, see above), which should reflect the robot's real
+    (pitched) attitude in ``base_link``'s (REP-103) convention rather than the sim's native one.
 
     Single-environment only (mirrors the deployment script's ``--num_envs 1`` requirement --
     world-frame dead-reckoning odometry isn't meaningful batched across parallel envs).
@@ -41,8 +55,6 @@ class OdomPublisher:
         odom_topic: str = "/odom",
         odom_frame: str = "odom",
         base_frame: str = "base_link",
-        imu_name: str = "imu",
-        kalman_cache_key: str = "robot_imu",
     ):
         import rclpy
         from nav_msgs.msg import Odometry
@@ -52,10 +64,15 @@ class OdomPublisher:
         self._Odometry = Odometry
         self._odom_frame = odom_frame
         self._base_frame = base_frame
-        self._imu_name = imu_name
-        self._kalman_attr = f"_wheel_imu_kalman_filter__{kalman_cache_key}"
         self._x = 0.0
         self._y = 0.0
+        # -CHASSIS_YAW_OFFSET_RAD: chassis_joint's rpy is chassis_link's orientation relative
+        # to base_link (child relative to parent), so undoing it to express a chassis-frame
+        # quantity in base_link's frame requires the inverse rotation. See CHASSIS_YAW_OFFSET_RAD.
+        self._q_correction = None  # lazily built on first publish() call (needs a torch device)
+        # Cached (qx, qy, qz, qw) from the most recent publish() call, for broadcast_tf() to
+        # re-stamp without recomputing the pose estimate itself.
+        self._last_orientation = None
 
         if not rclpy.ok():
             rclpy.init()
@@ -64,13 +81,24 @@ class OdomPublisher:
         self._odom_pub = self._node.create_publisher(Odometry, odom_topic, 10)
         self._tf_broadcaster = TransformBroadcaster(self._node)
 
-    def publish(self, env: "ManagerBasedRLEnv") -> None:
-        from geometry_msgs.msg import TransformStamped
+    @property
+    def position(self) -> tuple[float, float]:
+        """The dead-reckoned (x, y) position this publisher has integrated so far, in the
+        ``odom_frame``. Exposed so other bridges can share the same translation instead of
+        independently re-integrating it and drifting apart.
+        """
+        return self._x, self._y
 
-        kf = getattr(env, self._kalman_attr, None)
-        if kf is None:
-            # observation term hasn't run yet (e.g. called before the first env.reset())
-            return
+    def publish(self, kf: "WheelImuVelocityKalmanFilter", dt: float, yaw_rate: float) -> None:
+        """kf: the Kalman filter/orientation estimator instance to read from. dt: seconds since
+        the last publish() call. yaw_rate: raw IMU angular velocity about Z (body frame), for
+        the published twist -- not recomputed here, since it's not something the Kalman filter
+        itself estimates (only gravity-compensated forward/vertical velocity is)."""
+        if self._q_correction is None:
+            self._q_correction = math_utils.quat_from_angle_axis(
+                torch.tensor([-CHASSIS_YAW_OFFSET_RAD], device=kf.q_wb.device),
+                torch.tensor([[0.0, 0.0, 1.0]], device=kf.q_wb.device),
+            )
 
         v_y = kf.x[0, 0].item()
         q_wb = kf.q_wb[:1]
@@ -79,14 +107,16 @@ class OdomPublisher:
         body_vec[0, 1] = v_y
         world_vec = math_utils.quat_apply_yaw(q_wb, body_vec)[0]
 
-        dt = env.step_dt
         self._x += world_vec[0].item() * dt
         self._y += world_vec[1].item() * dt
 
-        yaw_rate = env.scene[self._imu_name].data.ang_vel_b.torch[0, 2].item()
-        qx, qy, qz, qw = (v.item() for v in q_wb[0])
+        q_base_link = math_utils.quat_mul(q_wb, self._q_correction)
+        qx, qy, qz, qw = (v.item() for v in q_base_link[0])
+        self._last_orientation = (qx, qy, qz, qw)
 
-        stamp = self._node.get_clock().now().to_msg()
+        from Twip.utils.sim_time import stamp_now
+
+        stamp = stamp_now()
 
         odom = self._Odometry()
         odom.header.stamp = stamp
@@ -102,6 +132,28 @@ class OdomPublisher:
         odom.twist.twist.angular.z = yaw_rate
         self._odom_pub.publish(odom)
 
+        self._send_tf(stamp)
+
+    def broadcast_tf(self) -> None:
+        """Re-broadcasts odom -> base_link TF using the pose from the most recent publish()
+        call, but a freshly-pumped timestamp -- no new state is computed (position/orientation
+        only actually change once per publish() call, when a fresh Kalman filter estimate is
+        available). Call this more often than publish() (e.g. once per
+        simulation_app.update() call, not just once per control step) so TF's timestamp keeps
+        tracking the sim clock closely instead of lagging behind the control loop's own
+        (comparatively expensive) per-step work. No-op if publish() hasn't run yet.
+        """
+        if self._last_orientation is None:
+            return
+
+        from Twip.utils.sim_time import stamp_now
+
+        self._send_tf(stamp_now())
+
+    def _send_tf(self, stamp) -> None:
+        from geometry_msgs.msg import TransformStamped
+
+        qx, qy, qz, qw = self._last_orientation
         tf = TransformStamped()
         tf.header.stamp = stamp
         tf.header.frame_id = self._odom_frame

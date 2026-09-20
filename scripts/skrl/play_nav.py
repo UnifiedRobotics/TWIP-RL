@@ -45,6 +45,7 @@ from isaaclab_tasks.utils import (
 )
 
 import Twip.tasks  # noqa: F401
+from Twip.tasks.manager_based.twip.mdp.observations import get_kalman_filter
 from Twip.utils.ros_odom import OdomPublisher
 from Twip.utils.ros_teleop import TeleopVelocityCommand
 from Twip.utils.velocity_plot import VelocityPlot
@@ -379,10 +380,17 @@ def main():
         odom_pub = OdomPublisher()
         print("[INFO] Odometry publishing on /odom")
 
+        def _publish_odom():
+            kf = get_kalman_filter(base_env, "robot_imu")
+            if kf is None:
+                return  # observation term hasn't run yet (e.g. before the first env.reset())
+            yaw_rate = base_env.scene["imu"].data.ang_vel_b.torch[0, 2].item()
+            odom_pub.publish(kf, base_env.step_dt, yaw_rate)
+
         # reset environment
         obs, _ = env.reset()
         teleop.apply(base_env)
-        odom_pub.publish(base_env)
+        _publish_odom()
         states = env.state()
         timestep = 0
 
@@ -402,7 +410,7 @@ def main():
                         actions = outputs[-1].get("mean_actions", outputs[0])
                     obs, _, _, _, _ = env.step(actions)
                     teleop.apply(base_env)
-                    odom_pub.publish(base_env)
+                    _publish_odom()
                     states = env.state()
                 if vel_plot is not None:
                     vel_plot.update()
