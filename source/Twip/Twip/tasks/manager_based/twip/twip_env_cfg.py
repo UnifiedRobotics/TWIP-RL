@@ -323,17 +323,17 @@ class RewardsCfg:
 
     # -- task
     track_lin_vel_y = RewTerm(
-        func=mdp.track_lin_vel_y_exp, weight=1.0, params={"command_name": "base_velocity", "std": 0.3}
+        func=mdp.track_lin_vel_y_exp, weight=1.0, params={"command_name": "base_velocity", "std": 0.25}
     )
     track_ang_vel_z = RewTerm(
         func=mdp.track_ang_vel_z_exp, weight=1.0, params={"command_name": "base_velocity", "std": 0.5}
-    )   
+    )
 
     # -- body orientation penalties
     flat_orientation_l2 = RewTerm(func=mdp.flat_orientation_l2, weight=-1.0e-5)
 
     # -- joint penalties
-    # dof_acc_l2 = RewTerm(func=mdp.joint_acc_l2, weight=-1.0e-5)
+    dof_acc_l2 = RewTerm(func=mdp.joint_acc_l2, weight=-1.0e-5)
     action_rate_l2 = RewTerm(func=mdp.action_rate_l2, weight=-5.0e-4)
 
     # -- termination penalties
@@ -350,7 +350,7 @@ class CurriculumCfg:
             "address": "commands.base_velocity.ranges.lin_vel_y",
             "modify_fn": mdp.set_curr_param,
             "modify_params": {
-                "value": (-1.0, 1.0),
+                "value": (-0.8, 0.8),
                 "start_step": 0
             }
         }
@@ -367,8 +367,7 @@ class CurriculumCfg:
             }
         }
     )
-
-  
+ 
 
 
 ##

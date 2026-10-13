@@ -9,6 +9,8 @@ __all__ = [
     "track_lin_vel_y_quad",
     "track_ang_vel_z_quad",
     "track_lin_vel_y_exp",
+    "sustained_lin_vel_y",
+    "sustained_ang_vel_z",
 
     "ImuOrientationEstimator",
     "WheelImuVelocityKalmanFilter",
@@ -28,6 +30,8 @@ from .rewards import (
     track_lin_vel_y_quad,
     track_ang_vel_z_quad,
     track_lin_vel_y_exp,
+    sustained_lin_vel_y,
+    sustained_ang_vel_z,
 )
 
 from .observations import (
