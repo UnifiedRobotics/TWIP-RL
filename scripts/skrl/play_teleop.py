@@ -95,6 +95,9 @@ parser.add_argument(
     help="Live-plot commanded vs. estimated vs. ground-truth body velocity for environment 0 during play.",
 )
 parser.add_argument(
+    "--plot_hz", type=float, default=5.0, help="Redraw rate of the --plot window [Hz] (samples are recorded every step)."
+)
+parser.add_argument(
     "--teleop_topic",
     type=str,
     default="/cmd_vel",
@@ -241,7 +244,7 @@ def main():
         timestep = 0
 
         # optional live plot of commanded vs. estimated vs. ground-truth body velocity (env 0)
-        vel_plot = VelocityPlot(base_env) if args_cli.plot else None
+        vel_plot = VelocityPlot(base_env, redraw_hz=args_cli.plot_hz) if args_cli.plot else None
 
         # simulate environment
         try:

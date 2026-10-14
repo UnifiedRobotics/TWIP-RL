@@ -121,6 +121,36 @@ else:
     algorithm = agent_cfg_entry_point.split("_cfg")[0].split("skrl_")[-1].lower()
 
 
+def install_policy_std_resets(agent, steps, log_std: float):
+    """Reset the Gaussian policy's log-std to `log_std` at the given timesteps.
+
+    Each skrl timestep is one env step, so these line up with the env's curriculum steps
+    (env.common_step_counter). Only the exploration noise is reset, not the learned mean actions,
+    and the optimizer's Adam state for that parameter is cleared so its momentum (built while the
+    noise was shrinking) doesn't immediately push it back down. PPO then shrinks the noise again
+    by itself as the policy converges on the new task.
+    """
+    import torch
+
+    policy = agent.models["policy"]
+    param = policy.log_std_parameter
+    pending = sorted(steps)
+    original_post_interaction = agent.post_interaction
+
+    def post_interaction(*, timestep: int, timesteps: int) -> None:
+        original_post_interaction(timestep=timestep, timesteps=timesteps)
+        while pending and timestep >= pending[0]:
+            step = pending.pop(0)
+            old_std = float(param.detach().exp().mean())
+            with torch.no_grad():
+                param.fill_(log_std)
+            agent.optimizer.state[param].clear()
+            print(f"[INFO] Timestep {timestep} (curriculum step {step}): reset policy std "
+                  f"{old_std:.4f} -> {float(torch.exp(torch.tensor(log_std))):.4f}")
+
+    agent.post_interaction = post_interaction
+
+
 def main():
     """Train with skrl agent."""
     env_cfg, agent_cfg = resolve_task_config(args_cli.task, agent_cfg_entry_point)
@@ -237,6 +267,13 @@ def main():
         if resume_path:
             print(f"[INFO] Loading model checkpoint from: {resume_path}")
             runner.agent.load(resume_path)
+
+        # re-inflate exploration noise when the curriculum changes the task
+        std_reset_steps = getattr(env_cfg, "policy_std_reset_steps", ())
+        if std_reset_steps:
+            initial_log_std = float(agent_cfg["models"]["policy"]["initial_log_std"])
+            install_policy_std_resets(runner.agent, std_reset_steps, initial_log_std)
+            print(f"[INFO] Policy std resets to log_std={initial_log_std} at timesteps {sorted(std_reset_steps)}")
 
         # run training
         try:

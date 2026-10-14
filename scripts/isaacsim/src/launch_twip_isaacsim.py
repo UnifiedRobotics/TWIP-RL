@@ -262,6 +262,9 @@ try:
         sim_time.pump()
         command = torch.tensor([[0.0, teleop.linear_x, teleop.angular_z]], device=device)
 
+        # Legacy 17-value layout (30 Hz checkpoints up to 2026-09-04). Newer checkpoints observe v_y
+        # only plus an action history and a physics-rate estimator; run those through TWIP-ROS2
+        # (twip_isaacsim_bridge + twip_policy), which picks the layout from the checkpoint.
         obs = torch.cat([ang_vel_b, lin_acc_b, lin_vel, command, joint_pos, joint_vel, action], dim=-1)
         action = policy.act(obs)
 

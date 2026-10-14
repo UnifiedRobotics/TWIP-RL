@@ -36,6 +36,9 @@ parser.add_argument(
     default=False,
     help="Live-plot commanded vs. estimated vs. ground-truth body velocity for environment 0.",
 )
+parser.add_argument(
+    "--plot_hz", type=float, default=5.0, help="Redraw rate of the --plot window [Hz] (samples are recorded every step)."
+)
 # append AppLauncher cli args
 add_launcher_args(parser)
 # simple agents should open Kit visualizer by default
@@ -72,7 +75,7 @@ def main():
         env.reset()
 
         # optional live plot of commanded vs. estimated vs. ground-truth body velocity (env 0)
-        vel_plot = VelocityPlot(env.unwrapped) if args_cli.plot else None
+        vel_plot = VelocityPlot(env.unwrapped, redraw_hz=args_cli.plot_hz) if args_cli.plot else None
 
         # simulate environment
         sim = env.unwrapped.sim

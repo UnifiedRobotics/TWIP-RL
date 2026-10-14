@@ -24,6 +24,9 @@ class VelocityPlot:
 
     Works with any actor driving `env.step()` -- a trained policy, a zero/random agent, or
     scripted actions -- since it only reads the observation manager and scene, not the agent.
+
+    Samples are recorded every step (cheap), but the figure is only redrawn at ``redraw_hz``:
+    matplotlib redraws are slow and would otherwise throttle the simulation.
     """
 
     def __init__(
@@ -33,6 +36,7 @@ class VelocityPlot:
         window_s: float = 10.0,
         lin_vel_term: str = "lin_vel",
         ang_vel_term: str = "imu_angular_velocity",
+        redraw_hz: float = 5.0,
     ):
         import matplotlib.pyplot as plt
 
@@ -43,6 +47,8 @@ class VelocityPlot:
         self._ang_vel_term = ang_vel_term
         self._dt = env.step_dt
         self._time = 0.0
+        self._redraw_every = max(1, round(1.0 / (redraw_hz * self._dt)))
+        self._steps = 0
 
         maxlen = max(1, int(window_s / self._dt))
         self._t = deque(maxlen=maxlen)
@@ -96,6 +102,10 @@ class VelocityPlot:
         self._cmd_ang.append(cmd[2])
         self._meas_ang.append(meas_ang[2])
         self._true_ang.append(true_ang[2].item())
+
+        self._steps += 1
+        if self._steps % self._redraw_every:
+            return
 
         t = list(self._t)
         self._line_cmd_lin.set_data(t, self._cmd_lin)

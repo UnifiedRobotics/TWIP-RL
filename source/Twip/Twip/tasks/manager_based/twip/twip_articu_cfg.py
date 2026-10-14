@@ -37,6 +37,10 @@ spawn=sim_utils.UsdFileCfg(
     ),
 # What is its initial position of the robot, and its joints?
     init_state=ArticulationCfg.InitialStateCfg(
+        # The articulation root is chassis_link, which sits on the wheel axle: spawn it one wheel
+        # radius up. At z=0 the wheels start buried in the ground and PhysX depenetrates them at up
+        # to max_depenetration_velocity, which at small physics steps launches the robot.
+        pos=(0.0, 0.0, 0.05),
         joint_pos={
             "left_wheel_joint": 0.0,
             "right_wheel_joint": 0.0,

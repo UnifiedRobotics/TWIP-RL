@@ -65,10 +65,14 @@ class TwipSceneCfg(InteractiveSceneCfg):
 class ActionsCfg:
     """Action specifications for the MDP."""
 
-    joint_velocity = mdp.JointVelocityActionCfg(
-        asset_name="robot", 
-        joint_names=["left_wheel_joint", "right_wheel_joint"], 
-        scale=30.0
+    # applied with a per-episode random delay (deployed IMU -> estimator -> policy -> CAN -> motor
+    # latency); rounded to whole physics steps
+    joint_velocity = mdp.DelayedJointVelocityActionCfg(
+        asset_name="robot",
+        joint_names=["left_wheel_joint", "right_wheel_joint"],
+        scale=30.0,
+        min_delay_s=0.0,
+        max_delay_s=0.05,
     )
 
 
@@ -78,9 +82,10 @@ class CommandsCfg:
 
     base_velocity = mdp.TwipVelocityCommandCfg(
         asset_name="robot",
-        resampling_time_range=(10.0, 10.0),
-        rel_standing_envs=0.02,
+        resampling_time_range=(5.0, 20.0),
+        rel_standing_envs=0.2,
         debug_vis=True,
+        # zero until COMMAND_STAGE_1_STEP; CurriculumCfg widens them to half, then full range
         ranges=mdp.TwipVelocityCommandCfg.Ranges(
             lin_vel_x=(0.0, 0.0),
             lin_vel_y=(0.0, 0.0),
@@ -97,30 +102,27 @@ class ObservationsCfg:
     class PolicyCfg(ObsGroup):
         """Observations for policy group."""
 
+        # Sensor terms come from the sensor sync (see TwipEnvCfg.sensor_sync): sampled every
+        # physics step with a random per-episode delay, like the deployed state estimator.
+
         # body orientation
-        imu_angular_velocity = ObsTerm(func=mdp.imu_ang_vel, noise=Unoise(n_min=-0.001, n_max=0.001), params={"asset_cfg": SceneEntityCfg("imu")})
-        imu_linear_acceleration = ObsTerm(func=mdp.imu_lin_acc, noise=Unoise(n_min=-0.001, n_max=0.001), params={"asset_cfg": SceneEntityCfg("imu")})
+        imu_angular_velocity = ObsTerm(func=mdp.synced_imu_ang_vel, noise=Unoise(n_min=-0.001, n_max=0.001))
+        imu_linear_acceleration = ObsTerm(func=mdp.synced_imu_lin_acc, noise=Unoise(n_min=-0.001, n_max=0.001))
 
-        # lin_vel = ObsTerm(func=mdp.base_lin_vel, noise=Unoise(n_min=-0.001, n_max=0.001), params={"asset_cfg": SceneEntityCfg("robot")})
+        # tilt: the state estimator's gravity direction in the body frame (estimated, not ground truth)
+        projected_gravity = ObsTerm(func=mdp.synced_projected_gravity)
 
-        lin_vel = ObsTerm(
-            func=mdp.kalman_body_lin_vel,
-            noise=Unoise(n_min=-0.001, n_max=0.001),
-            params={
-                "asset_cfg": SceneEntityCfg("robot", joint_names=["left_wheel_joint", "right_wheel_joint"]),
-                "imu_cfg": SceneEntityCfg("imu"),
-                "wheel_radius": 0.05,
-            },
-        )
+        # Kalman-filtered forward velocity v_y only: v_z has no measurement and drifts
+        lin_vel = ObsTerm(func=mdp.synced_lin_vel_y, noise=Unoise(n_min=-0.001, n_max=0.001))
 
         # commands
         velocity_commands = ObsTerm(func=mdp.generated_commands, params={"command_name": "base_velocity"})
 
         # joint states
-        joint_pos = ObsTerm(func=mdp.joint_pos) #noise=Unoise(n_min=-0.01, n_max=0.01))
-        joint_vel = ObsTerm(func=mdp.joint_vel) #noise=Unoise(n_min=-1.5, n_max=1.5))
+        joint_vel = ObsTerm(func=mdp.synced_joint_vel) #noise=Unoise(n_min=-1.5, n_max=1.5))
 
-        # previous action
+        # previous actions (oldest first), enough to cover the action delay so the policy can infer
+        # what it has commanded but not yet felt; history_length is set in TwipEnvCfg.__post_init__
         actions = ObsTerm(func=mdp.last_action)
 
         def __post_init__(self) -> None:
@@ -308,9 +310,7 @@ class EventCfg:
         mode="interval",
         interval_range_s=(4.0, 8.0),
         params={
-            # Small random bumps (uneven floor, cable snag, being nudged) on top of the
-            # balance task -- encourages robustness rather than overfitting to a
-            # perfectly smooth, undisturbed simulation.
+            # Small random bumps (uneven floor, cable snag, being nudged)
             "velocity_range": {"x": (-0.1, 0.1), "y": (-0.15, 0.15), "yaw": (-0.3, 0.3)},
         },
     )
@@ -330,44 +330,159 @@ class RewardsCfg:
     )
 
     # -- body orientation penalties
-    flat_orientation_l2 = RewTerm(func=mdp.flat_orientation_l2, weight=-1.0e-5)
+    flat_orientation_l2 = RewTerm(func=mdp.flat_orientation_l2, weight=-0.001)
 
     # -- joint penalties
-    dof_acc_l2 = RewTerm(func=mdp.joint_acc_l2, weight=-1.0e-5)
-    action_rate_l2 = RewTerm(func=mdp.action_rate_l2, weight=-5.0e-4)
+    dof_acc_l2 = RewTerm(func=mdp.joint_acc_l2, weight=-1.0e-4)
+    action_rate_l2 = RewTerm(func=mdp.action_rate_l2, weight=-1.0e-4)
 
     # -- termination penalties
     terminated = RewTerm(func=mdp.is_terminated, weight=-50.0)
+
+
+# Curriculum stage boundaries [env steps]. The policy's exploration noise is reset at each one
+# (TwipEnvCfg.policy_std_reset_steps, applied by scripts/skrl/train.py).
+COMMAND_STAGE_1_STEP = 20_000  # zero commands -> half range
+COMMAND_STAGE_2_STEP = 40_000  # half range -> full range
+COMMAND_STAGE_3_STEP = 60_000  # full range -> smooth control
+FULL_LIN_VEL_Y = (-0.8, 0.8)
+FULL_ANG_VEL_Z = (-2.0, 2.0)
 
 
 @configclass
 class CurriculumCfg:
     """Curriculum terms for the MDP."""
 
-    vel_command_stage_1 = CurrTerm(
+    # Stage 1 - prioritize self balancing
+
+    disable_action_rate = CurrTerm(
+        func=mdp.modify_reward_weight,
+        params={
+            "term_name": "action_rate_l2",
+            "weight": 0.0,
+            "num_steps": 0
+        }
+    )
+
+    disable_acc_dof = CurrTerm(
+        func=mdp.modify_reward_weight,
+        params={
+            "term_name": "dof_acc_l2",
+            "weight": 0.0,
+            "num_steps": 0
+        }
+    )
+
+    prioritize_flat_orientation = CurrTerm(
+        func=mdp.modify_reward_weight,
+        params={
+            "term_name": "flat_orientation_l2",
+            "weight": -0.01,
+            "num_steps": 0
+        }
+    )
+
+
+    # Stage 2 - half-range commands, prioritize velocity tracking
+
+    command_lin_vel_half = CurrTerm(
         func=mdp.modify_term_cfg,
         params={
             "address": "commands.base_velocity.ranges.lin_vel_y",
             "modify_fn": mdp.set_curr_param,
             "modify_params": {
-                "value": (-0.8, 0.8),
-                "start_step": 0
+                "value": (0.5 * FULL_LIN_VEL_Y[0], 0.5 * FULL_LIN_VEL_Y[1]),
+                "start_step": COMMAND_STAGE_1_STEP,
+                "end_step": COMMAND_STAGE_2_STEP,
             }
         }
     )
 
-    ang_command_stage_1 = CurrTerm(
+    command_ang_vel_half = CurrTerm(
         func=mdp.modify_term_cfg,
         params={
             "address": "commands.base_velocity.ranges.ang_vel_z",
             "modify_fn": mdp.set_curr_param,
             "modify_params": {
-                "value": (-2.0, 2.0),
-                "start_step": 0
+                "value": (0.5 * FULL_ANG_VEL_Z[0], 0.5 * FULL_ANG_VEL_Z[1]),
+                "start_step": COMMAND_STAGE_1_STEP,
+                "end_step": COMMAND_STAGE_2_STEP,
             }
         }
     )
- 
+
+    prioritize_vel_tracking = CurrTerm(
+        func=mdp.modify_reward_weight,
+        params={
+            "term_name": "flat_orientation_l2",
+            "weight": -0.001,
+            "num_steps": COMMAND_STAGE_1_STEP
+        }
+    )
+
+    command_rel_standing_envs = CurrTerm(
+        func=mdp.modify_term_cfg,
+        params={
+            "address": "commands.base_velocity.rel_standing_envs",
+            "modify_fn": mdp.set_curr_param,
+            "modify_params": {
+                "value": 0.02,
+                "start_step": COMMAND_STAGE_1_STEP
+            }
+        }
+    )
+
+    command_rate = CurrTerm(
+        func=mdp.modify_term_cfg,
+        params={
+            "address": "commands.base_velocity.resampling_time_range",
+            "modify_fn": mdp.set_curr_param,
+            "modify_params": {
+                "value": (1.0, 10.0),
+                "start_step": COMMAND_STAGE_1_STEP
+            }
+        }
+    )
+
+
+
+    # Stage 3 - full-range commands, smoother control: enable action-rate and joint-acceleration penalties
+
+    command_lin_vel_full = CurrTerm(
+        func=mdp.modify_term_cfg,
+        params={
+            "address": "commands.base_velocity.ranges.lin_vel_y",
+            "modify_fn": mdp.set_curr_param,
+            "modify_params": {"value": FULL_LIN_VEL_Y, "start_step": COMMAND_STAGE_2_STEP},
+        }
+    )
+
+    command_ang_vel_full = CurrTerm(
+        func=mdp.modify_term_cfg,
+        params={
+            "address": "commands.base_velocity.ranges.ang_vel_z",
+            "modify_fn": mdp.set_curr_param,
+            "modify_params": {"value": FULL_ANG_VEL_Z, "start_step": COMMAND_STAGE_2_STEP},
+        }
+    )
+
+    enable_action_rate = CurrTerm(
+        func=mdp.modify_reward_weight,
+        params={
+            "term_name": "action_rate_l2",
+            "weight": -0.01,
+            "num_steps": COMMAND_STAGE_2_STEP
+        }
+    )
+
+    enable_acc_dof = CurrTerm(
+        func=mdp.modify_reward_weight,
+        params={
+            "term_name": "dof_acc_l2",
+            "weight": -1.0e-7,
+            "num_steps": COMMAND_STAGE_2_STEP
+        }
+    )
 
 
 ##
@@ -388,18 +503,39 @@ class TwipEnvCfg(ManagerBasedRLEnvCfg):
     events = EventCfg()
     rewards = RewardsCfg()
     curriculum = CurriculumCfg()
+    # physics-rate sensor sampling, sensor delay and the deployed state estimator
+    sensor_sync = mdp.TwipSensorSyncCfg(
+        asset_cfg=SceneEntityCfg("robot", joint_names=["left_wheel_joint", "right_wheel_joint"]),
+        imu_cfg=SceneEntityCfg("imu"),
+        wheel_radius=0.05,
+        min_obs_delay_s=0.0,
+        max_obs_delay_s=1.0 / 60.0,
+        # tilt_kp 2.0 + motion compensation: 1.9 deg mean tilt error while balancing and driving in
+        # sim, vs 6.0 deg for kp 0.5 without it (scripts/tools/eval_tilt_estimator.py)
+        tilt_kp=2.0,
+        bias_ki=0.0,
+        accel_gate=2.0,
+        motion_comp=("forward", "turn", "lever_arm"),
+    )
+    # env steps at which train.py resets the policy's exploration noise (log-std) to its initial
+    # value, so PPO explores the new task after each command-curriculum switch. () = never.
+    policy_std_reset_steps: tuple[int, ...] = (COMMAND_STAGE_1_STEP, COMMAND_STAGE_2_STEP)
 
     # Post initialization
     def __post_init__(self) -> None:
         """Post initialization."""
-        # general settings
+        # general settings: 120 Hz physics, 60 Hz control (the deployed control rate)
         self.decimation = 2
         self.sim.render_interval = self.decimation
         self.episode_length_s = 20.0
         # viewer settings
         self.viewer.eye = (5.0, 0.0, 5.0)
         # simulation settings
-        self.sim.dt = 1 / 60.0
+        self.sim.dt = 1 / 120.0
+        # observe as many past actions as can still be in flight under the action delay
+        self.observations.policy.actions.history_length = mdp.action_history_length(
+            self.actions.joint_velocity.max_delay_s, self.sim.dt, self.decimation
+        )
 
 
 @configclass
@@ -418,8 +554,8 @@ class TwipEnvCfg_PLAY(TwipEnvCfg):
 
         # Commands available during play
         self.curriculum = None
-        self.commands.base_velocity.ranges.lin_vel_y = (-1.0, 1.0)
-        self.commands.base_velocity.ranges.ang_vel_z = (-2.0, 2.0)
+        self.commands.base_velocity.ranges.lin_vel_y = (-0.4, 0.4)
+        self.commands.base_velocity.ranges.ang_vel_z = (-1.0, 1.0)
 
         # run indefinitely during play: disable the time-out termination
         self.terminations.time_out = None
