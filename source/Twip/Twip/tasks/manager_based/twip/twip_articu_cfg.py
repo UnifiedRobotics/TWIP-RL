@@ -21,7 +21,7 @@ TWIP_CFG = ArticulationCfg(
 
 # Where is the USD file for this robot?
 spawn=sim_utils.UsdFileCfg(
-    usd_path=str(_ASSETS_DIR / "twip.usd"),
+    usd_path=str(_ASSETS_DIR / "v2" / "twip.usd"),
         activate_contact_sensors=False,
         rigid_props=sim_utils.RigidBodyPropertiesCfg(
             rigid_body_enabled=True,
@@ -37,10 +37,11 @@ spawn=sim_utils.UsdFileCfg(
     ),
 # What is its initial position of the robot, and its joints?
     init_state=ArticulationCfg.InitialStateCfg(
-        # The articulation root is chassis_link, which sits on the wheel axle: spawn it one wheel
-        # radius up. At z=0 the wheels start buried in the ground and PhysX depenetrates them at up
-        # to max_depenetration_velocity, which at small physics steps launches the robot.
-        pos=(0.0, 0.0, 0.05),
+        # The articulation root is body_link, 0.05 m above the wheel axle (wheel joints at z=-0.05 in
+        # body_link, wheel radius 0.05): spawn it at 0.10 so the wheels just touch the ground. Lower,
+        # the wheels start buried and PhysX depenetrates them at up to max_depenetration_velocity,
+        # which at small physics steps launches the robot.
+        pos=(0.0, 0.0, 0.10),
         joint_pos={
             "left_wheel_joint": 0.0,
             "right_wheel_joint": 0.0,
@@ -50,8 +51,8 @@ spawn=sim_utils.UsdFileCfg(
     actuators={
         "wheels": ImplicitActuatorCfg(
             joint_names_expr=["left_wheel_joint","right_wheel_joint"],
-            effort_limit_sim=6.0,
-            velocity_limit_sim=30.0,
+            effort_limit_sim=21.0,
+            velocity_limit_sim=33.5,
             stiffness=0.0,
             damping=10.0,
         ),

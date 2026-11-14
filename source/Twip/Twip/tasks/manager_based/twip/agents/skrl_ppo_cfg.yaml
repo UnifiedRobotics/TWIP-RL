@@ -40,11 +40,13 @@ memory:
 # https://skrl.readthedocs.io/en/latest/api/agents/ppo.html
 agent:
   class: PPO
-  rollouts: 64
+  # Horizons kept in seconds when moving from 60 to 50 Hz control (1 - x_50 = 1.2 * (1 - x_60)):
+  # rollouts 1.08 s (was 64 @ 60 Hz), discount 3.33 s (was 0.995), GAE lambda 0.67 s (was 0.975).
+  rollouts: 54
   learning_epochs: 5
   mini_batches: 4
-  discount_factor: 0.995
-  gae_lambda: 0.975
+  discount_factor: 0.994
+  gae_lambda: 0.970
   learning_rate: 3.0e-04
   learning_rate_scheduler: KLAdaptiveLR
   learning_rate_scheduler_kwargs:
@@ -76,5 +78,5 @@ agent:
 # https://skrl.readthedocs.io/en/latest/api/trainers/sequential.html
 trainer:
   class: SequentialTrainer
-  timesteps: 120000
+  timesteps: 60000
   environment_info: log

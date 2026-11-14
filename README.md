@@ -39,8 +39,8 @@ Two gym tasks are registered (`source/Twip/Twip/tasks/manager_based/twip/__init_
 
 | Task ID | Env config | Notes |
 |---|---|---|
-| `Twip-Locomotion-Train` | `TwipEnvCfg` | 4096 parallel envs, observation noise + curriculum enabled. |
-| `Twip-Locomotion-Play` | `TwipEnvCfg_PLAY` | 4 envs, noise/curriculum disabled, wider command range for manual evaluation. |
+| `Twip-Locomotion-Train` | `TwipEnvCfg` | 4096 parallel envs, sensor noise + curriculum enabled. |
+| `Twip-Locomotion-Play` | `TwipEnvCfg_PLAY` | 1 env, no pushes or curriculum, ±0.4 m/s / ±1 rad/s commands for manual evaluation (sensor noise stays on, as on the robot). |
 
 Both use the PPO agent config at `source/Twip/Twip/tasks/manager_based/twip/agents/skrl_ppo_cfg.yaml`.
 
@@ -89,6 +89,50 @@ python scripts/skrl/play_skrl.py --task Twip-Locomotion-Play --num_envs 4 --plot
 python scripts/skrl/play_lidar.py --task=Twip-Locomotion-Play --viz=kit --checkpoint=logs/skrl/twip/2026-09-04_13-15-40_ppo_torch/checkpoints/best_agent.pt --lidar_config=Example_Rotary
 ```
 
+### Actuator experiments
+
+Run a checkpoint through four fixed commands and record the wheel actuators. Each experiment
+does a reset, then 2 s of balancing at zero command (not recorded), then 10 s at the command,
+sampled every physics step (100 Hz):
+
+| # | experiment | v_x | yaw rate |
+|---|---|---|---|
+| 1 | `stationary` | 0 | 0 |
+| 2 | `forward` | `--vx` | 0 |
+| 3 | `yaw` | 0 | `--wz` |
+| 4 | `full` | `--vx` | `--wz` |
+
+Isaac Lab (`--vx` / `--wz` default to the max of the command ranges):
+
+```bash
+python scripts/skrl/run_experiments.py --task Twip-Locomotion-Play --headless \
+    --checkpoint logs/skrl/twip/<run>/checkpoints/best_agent.pt [--experiments stationary,full]
+```
+
+ROS 2 stack in Isaac Sim (TWIP-ROS2; run with `bringup.launch.py use_sim_time:=true` up):
+
+```bash
+python3 ~/ros2_ws/src/TWIP-ROS2/twip_isaacsim_bridge/tools/actuator_experiments.py \
+    --out ~/Projects/Twip/logs/experiments
+```
+
+Each run writes `logs/experiments/<stamp>_<isaaclab|ros>/<i>_<name>.csv` plus a `.json` with
+the command, timing and whether the robot fell (a fall ends the experiment early). Both
+sources share these columns:
+
+| Column | Description |
+|---|---|
+| `t` | seconds since the command was applied |
+| `cmd_vx`, `cmd_wz` | command |
+| `{left,right}_pos`, `_vel`, `_acc` | wheel position [rad], velocity [rad/s], acceleration [rad/s²], where acceleration is a 1-step finite difference |
+| `{left,right}_vel_target` | velocity target sent to the wheel [rad/s] |
+| `{left,right}_effort` | measured wheel torque [N·m] (PhysX projected joint force, which is also `/joint_states` effort in the bridge) |
+
+Isaac Lab also records `{left,right}_effort_model`, `action_*`, ground-truth `body_vx` and
+`body_wz`, and `tilt_deg`. ROS also records `est_vx`. `effort_model` is the implicit actuator's
+damping·(target − vel) estimate. It overstates the real torque by a large factor (the light wheel
+reaches its target within one physics step), so use `effort`.
+
 ### Sanity-check agents
 
 These step the environment with dummy actions to confirm it's wired up correctly (no trained
@@ -104,48 +148,84 @@ python scripts/random_agent.py --task Twip-Locomotion-Train --plot
 
 ## Training configuration summary
 
-Defined in `source/Twip/Twip/tasks/manager_based/twip/twip_env_cfg.py`.
+Defined in `source/Twip/Twip/tasks/manager_based/twip/twip_env_cfg.py`. Everything matches the
+deployed ROS 2 stack (TWIP-ROS2: `tm151_node` → `state_estimator` → `twip_policy`), so a checkpoint
+runs there unchanged.
 
-**Environment:** `episode_length_s = 20.0`, `decimation = 2`, `sim.dt = 1/60 s` (~33.3 ms control
-step). Action space is joint-velocity control (scale 30.0) on `left_wheel_joint` /
-`right_wheel_joint`. Body-frame convention: X = lateral (wheel axle), Y = forward, Z = up.
-Velocity commands (`lin_vel_x`, `lin_vel_y`, `ang_vel_z`) resample every 10 s; `lin_vel_x` stays
-fixed at 0 (no lateral motion), 2% of envs are commanded to stand still.
+**Robot and frames:** `source/Twip/assets/v2/twip.usd` (from TWIP-ROS2's `urdf/v2`). The
+articulation root is `body_link`; `base_link`, `body_link` and `imu_link` share axes. All
+observations, commands and rewards use **base_link's axes (ROS REP 103): X forward, Y left (wheel
+axle), Z up**. `TwipSensorSyncCfg.imu_root_rot` is the root-to-`imu_link` rotation (identity); a
+startup check stops training if the USD disagrees, e.g. if it wasn't re-exported after a URDF change. Both wheel joints turn
+about +Y, so a positive wheel velocity rolls forward.
 
-**Observations** (policy group, ±0.001 uniform noise on most terms):
+**Rates:** `sim.dt = 0.01` (100 Hz physics = the TM151 / wheel sensor rate), `decimation = 2` (50 Hz
+policy). TWIP-ROS2 reads both from the run's `params/env.yaml` (`sensor_rate:=100 control_rate:=50`).
+Episodes last 20 s. Actions are joint-velocity targets (scale 30) on `left_wheel_joint` /
+`right_wheel_joint`, applied with a random 0–50 ms delay.
 
-| Term | Source | Description |
+**Sensors** (`mdp.TwipSensorSync`, sampled every physics step with a 0–10 ms random delay):
+- **IMU:** a PVA sensor on `imu_link` (base_link axes). Only what the real TM151 outputs is used:
+  gyro, accelerometer (specific force: +9.81 on Z at rest) and orientation. Projected gravity and the
+  gravity-compensated acceleration are computed from the orientation, as on the robot.
+- **Wheel encoders:** the joint velocities.
+- **Velocity:** a wheel + IMU Kalman filter (the same filter as TWIP-ROS2's `state_estimator`).
+- **Noise:** based on the TM151 measured at rest, ×5 for motor vibration, plus per-episode biases:
+  - gyro: σ 0.01 rad/s, bias ±0.005 rad/s;
+  - accel: σ 0.1 m/s², bias ±0.05 m/s²;
+  - orientation: σ 0.2°, tilt bias ≤ 1°;
+  - wheels: σ 0.05 rad/s (a placeholder until the CAN data is known).
+
+  The policy and the Kalman filter see the same corrupted sample.
+
+**Observations** (policy group; function names as TWIP-ROS2's `obs_layout.py` expects):
+
+| Term | Function | Description |
 |---|---|---|
-| `imu_angular_velocity` | `mdp.imu_ang_vel` | IMU angular velocity, sensor frame. |
-| `imu_linear_acceleration` | `mdp.imu_lin_acc` | IMU proper (uncompensated) linear acceleration. |
-| `lin_vel` | `mdp.kalman_body_lin_vel` | Kalman-filtered `[v_y, v_z]` estimate fusing wheel encoders + IMU — see [source/Twip/Twip/tasks/manager_based/twip/mdp/observations.py](source/Twip/Twip/tasks/manager_based/twip/mdp/observations.py). |
-| `velocity_commands` | `mdp.generated_commands` | Current `[lin_vel_x, lin_vel_y, ang_vel_z]` command. |
-| `joint_pos` / `joint_vel` | `mdp.joint_pos` / `mdp.joint_vel` | Wheel joint state. |
-| `actions` | `mdp.last_action` | Previous action applied. |
+| `imu_angular_velocity` | `synced_imu_ang_vel` | gyro [rad/s] |
+| `imu_linear_acceleration` | `synced_imu_lin_acc_comp` | gravity-compensated acceleration f + 9.81·g [m/s²] |
+| `orientation` | `synced_imu_quat` | IMU orientation, XYZW, w ≥ 0 |
+| `projected_gravity` | `synced_projected_gravity` | R(q)ᵀ(0, 0, −1), from the IMU orientation |
+| `lin_vel` | `synced_lin_vel_x` | Kalman-filtered forward velocity [m/s] |
+| `velocity_commands` | `generated_commands` | `[v_x, 0, yaw rate]` |
+| `joint_vel` | `synced_joint_vel` | wheel velocities [rad/s] |
+| `actions` | `last_action` | past actions covering the action delay (3 at 50 Hz) |
 
-**Rewards:**
+**Commands** (`mdp.TwipVelocityCommand`): forward velocity `lin_vel_x` and yaw rate. **Heading
+hold** is on. The sampled yaw rate is a reference that moves a target heading. The commanded yaw
+rate is `clip(ω_ref + k·wrap(target − heading), ±2 rad/s)` (k = 1, error clamped to 0.5 rad), so a
+zero yaw-rate command holds heading and disturbances get corrected. TWIP-ROS2's `twip_policy`
+applies the same law (`heading_hold`).
+
+**Rewards** use ground truth from a second PVA (`base`: the wheel axle in base_link axes, never
+observed):
 
 | Term | Weight | Description |
 |---|---|---|
-| `track_lin_vel_y` | +1.0 | Exponential-kernel tracking of commanded forward velocity. |
-| `track_ang_vel_z` | +1.2 | Exponential-kernel tracking of commanded yaw rate. |
-| `flat_orientation_l2` | -1e-5 | Penalizes tilt away from upright. |
-| `dof_acc_l2` | -1e-5 | Penalizes large wheel accelerations. |
-| `action_rate_l2` | -5e-3 | Penalizes jerky (fast-changing) actions. |
-| `terminated` | -50.0 | Large penalty for a non-timeout termination (falling over). |
+| `track_lin_vel_x` | +1.0 | exponential-kernel tracking of the forward velocity command |
+| `track_ang_vel_z` | +1.0 | exponential-kernel tracking of the yaw-rate command (includes the heading correction) |
+| `flat_orientation_l2` | curriculum | penalizes tilt away from upright |
+| `dof_acc_l2`, `action_rate_l2` | curriculum | smoothness penalties, enabled in stage 3 |
+| `terminated` | −50.0 | falling over |
 
-**Terminations:** `time_out` (episode reaches 20 s — not a failure) and `bad_orientation`
-(terminates once the robot tilts more than 35° from upright).
+**Terminations:** `time_out` (20 s) and `bad_orientation` (tilt > 40°, 45° from stage 4).
 
-**Events (on reset):** `reset_base` randomizes root x/y position (±0.1 m) and yaw (±π), zeroing
-all velocities; `reset_robot_joints` randomizes wheel joint position by up to ±20% of default.
+**Curriculum** (env steps at 50 Hz):
+- from 0: zero commands, balance only;
+- from 21k: half-range commands;
+- from 42k: full range (±0.8 m/s, ±2 rad/s);
+- from 67k: smoothness penalties on;
+- from 100k: turbo forward range.
 
-**Curriculum:** `command_stage_1` widens the forward-velocity command range to `(-0.5, 0.5)`
-m/s from the start of training (disabled entirely in the `Play` config).
+The policy's exploration noise is reset at each stage.
 
-**PPO agent** (`agents/skrl_ppo_cfg.yaml`): `[128, 128]` ELU policy/value MLPs, `rollouts: 32`,
-`learning_epochs: 5`, `mini_batches: 4`, `discount_factor: 0.99`, `gae_lambda: 0.95`,
-`learning_rate: 3e-4` with KL-adaptive scheduling, `timesteps: 40000` total by default.
+**Domain randomization:** contact friction, body/wheel mass, inertia, body COM, wheel damping,
+joint friction and armature; random pushes every 4–8 s.
+
+**PPO agent** (`agents/skrl_ppo_cfg.yaml`): `[128, 128]` ELU MLPs, `rollouts: 54`,
+`learning_epochs: 5`, `mini_batches: 4`, `discount_factor: 0.994`, `gae_lambda: 0.970` (the tuned
+60 Hz horizons kept in seconds at 50 Hz), learning rate 3e-4 with KL-adaptive scheduling,
+`timesteps: 133000`.
 
 ## Set up IDE (Optional)
 

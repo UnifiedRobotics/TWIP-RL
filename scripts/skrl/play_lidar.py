@@ -6,9 +6,9 @@
 """
 Script to play a checkpoint of an RL agent from skrl -- just to keep the self-balancing Twip
 upright -- while attaching an RTX lidar (an NVIDIA RTX lidar config, e.g. Example_Rotary_2D)
-under the robot's ``lidar_link`` prim and publishing its ``sensor_msgs/PointCloud2`` on
+under the robot's ``imu_link`` prim (the v2 robot has no lidar_link) and publishing its ``sensor_msgs/PointCloud2`` on
 ``/point_cloud`` over ROS 2, so it can be eyeballed in rviz2 (set rviz2's Fixed Frame to
-``lidar_link`` directly; no odom/TF is published here, so there's no other frame to pick).
+``imu_link`` directly; no odom/TF is published here, so there's no other frame to pick).
 
 Always drives the robot from ``/cmd_vel`` (a ``geometry_msgs/Twist``), exactly like
 ``play_teleop.py`` -- ``Twip.utils.ros_teleop.TeleopVelocityCommand`` subscribes
@@ -143,6 +143,13 @@ parser.add_argument(
     help="joy_node 'device_id' (SDL joystick index) to use for --teleop joystick. Skips the interactive prompt.",
 )
 parser.add_argument(
+    "--gamepad",
+    type=str,
+    default="ps4",
+    choices=["ps4", "xbox"],
+    help="Gamepad mapping for --teleop joystick: the twip package's config/teleop/joystick_<gamepad>.yaml.",
+)
+parser.add_argument(
     "--teleop_topic",
     type=str,
     default="/cmd_vel",
@@ -208,7 +215,7 @@ def _add_environment_to_scene(env_cfg, usd_path: str):
 
 
 def _attach_lidar(base_env, config: str):
-    """Create an RTX lidar under the robot's existing `lidar_link` prim and attach ROS 2
+    """Create an RTX lidar under the robot's `imu_link` prim (the v2 robot has no lidar_link) and attach ROS 2
     PointCloud2 + object-ID-map writers to it directly via Replicator, plus an in-viewport
     debug-draw writer so the point cloud is visible in Isaac Sim itself without ROS2/rviz2.
     The ROS2 side is ported verbatim from play_nav.py's ``_attach_lidar`` (same
@@ -222,7 +229,8 @@ def _attach_lidar(base_env, config: str):
     from isaacsim.sensors.experimental.rtx import Lidar
 
     robot_prim_path = f"{base_env.scene.env_prim_paths[0]}/Robot"
-    lidar_path = f"{robot_prim_path}/Geometry/base_link/chassis_link/body_link/lidar_link/RtxLidar"
+    # The v2 robot has no lidar_link: the lidar is mounted on imu_link (base_link axes).
+    lidar_path = f"{robot_prim_path}/Geometry/base_link/body_link/imu_link/RtxLidar"
 
     # Create an RTX Lidar with FULL auxiliary output level
     lidar = Lidar.create(
@@ -240,7 +248,7 @@ def _attach_lidar(base_env, config: str):
     writer = rep.writers.get("RtxLidarROS2PublishPointCloud")
     writer.initialize(
         topicName="point_cloud",
-        frameId="lidar_link",
+        frameId="imu_link",
         outputIntensity=True,
         outputObjectId=True,
     )
@@ -261,13 +269,19 @@ def _attach_lidar(base_env, config: str):
 
 
 def _joy_package_share_dir() -> str:
-    """Resolve the ``twip`` ROS 2 package's share directory (holds ``config/joystick.yaml``)
+    """Resolve the ``twip`` ROS 2 package's share directory (holds ``config/teleop/joystick_<gamepad>.yaml``)
     via ``ros2 pkg prefix`` rather than importing ``ament_index_python`` directly -- this
     script runs under the IsaacLab/Isaac Sim Python interpreter, a different one than the
     system ROS 2 install, so ament_index_python isn't guaranteed importable in-process, but the
     ``ros2`` CLI is (it must already be on PATH for isaacsim.ros2.bridge/rclpy to work at all).
     """
-    prefix = subprocess.check_output(["ros2", "pkg", "prefix", "twip"], text=True).strip()
+    try:
+        prefix = subprocess.check_output(["ros2", "pkg", "prefix", "twip"], text=True).strip()
+    except subprocess.CalledProcessError:
+        raise SystemExit(
+            "[ERROR] ROS 2 package 'twip' not found: source the TWIP-ROS2 workspace first"
+            " (source ~/ros2_ws/install/setup.bash), or use --teleop none and run joystick.launch.py separately."
+        )
     return os.path.join(prefix, "share", "twip")
 
 
@@ -316,7 +330,7 @@ def _select_joystick_device(requested_id: int | None) -> int:
         print("[WARNING] Invalid selection, try again.")
 
 
-def _start_teleop(mode: str, joy_device_id: int | None) -> list[subprocess.Popen]:
+def _start_teleop(mode: str, joy_device_id: int | None, gamepad: str = "ps4") -> list[subprocess.Popen]:
     """Launch the requested teleop input pipeline as ROS 2 node subprocesses, publishing
     ``geometry_msgs/Twist`` on ``/cmd_vel`` for ``TeleopVelocityCommand`` to read. Mirrors the
     ``twip`` ROS 2 package's ``joystick.launch.py`` (joy_node + teleop_twist_joy) for
@@ -327,10 +341,10 @@ def _start_teleop(mode: str, joy_device_id: int | None) -> list[subprocess.Popen
         return []
 
     if mode == "joystick":
-        joy_params = os.path.join(_joy_package_share_dir(), "config", "joystick.yaml")
+        joy_params = os.path.join(_joy_package_share_dir(), "config", "teleop", f"joystick_{gamepad}.yaml")
         device_id = _select_joystick_device(joy_device_id)
         print(f"[INFO] Starting joy_node (device_id={device_id}) + teleop_twist_joy -> /cmd_vel")
-        print("[INFO] Hold the enable button (see config/joystick.yaml's enable_button) while moving the stick.")
+        print(f"[INFO] Hold the enable button (see {joy_params}'s enable_button) while moving the stick.")
         return [
             subprocess.Popen([
                 "ros2", "run", "joy", "joy_node",
@@ -491,7 +505,7 @@ def main():
         # RTX lidar -> /point_cloud
         lidar_handles = _attach_lidar(base_env, args_cli.lidar_config)
         print(f"[INFO] RTX lidar ({args_cli.lidar_config}) publishing PointCloud2 on /point_cloud")
-        print("[INFO] In rviz2: set Fixed Frame to 'lidar_link' and add a PointCloud2 display on /point_cloud.")
+        print("[INFO] In rviz2: set Fixed Frame to 'imu_link' and add a PointCloud2 display on /point_cloud.")
 
         # convert to single-agent instance if required by the RL algorithm
         if isinstance(env.unwrapped.cfg, DirectMARLEnvCfg) and algorithm in ["ppo"]:
@@ -533,7 +547,7 @@ def main():
         # optional: have this script start the requested input pipeline's ROS 2 node(s)
         # (joy_node+teleop_twist_joy, or teleop_twist_keyboard) publishing /cmd_vel itself,
         # instead of running joystick.launch.py (or anything else) in another terminal.
-        teleop_procs = _start_teleop(args_cli.teleop, args_cli.joy_device_id)
+        teleop_procs = _start_teleop(args_cli.teleop, args_cli.joy_device_id, args_cli.gamepad)
 
         # ROS 2 teleop bridge -- always listens on args_cli.teleop_topic and overrides the
         # base_velocity command each step, exactly like play_teleop.py, regardless of whether

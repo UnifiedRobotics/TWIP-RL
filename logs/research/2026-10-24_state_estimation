@@ -1,0 +1,79 @@
+I checked your local Isaac Lab install (~/IsaacLab, version 3.0.0). You're half right on point 2, and the TM151 makes the velocity problem easier than it looks.
+
+Your two questions
+1. There's no TM151 preset, but you can build an equivalent from two sensors attached to the base link:
+
+ImuCfg gives ang_vel_b (gyro) and lin_acc_b (accelerometer). That's all; in 3.0 it deliberately models only what a physical IMU measures.
+PvaCfg gives quat_w, projected_gravity_b, lin_vel_b and so on. This is where orientation lives, through mdp.pva_projected_gravity and mdp.pva_orientation.
+2. You're partly right. ImuCfg has no orientation, but PvaCfg does. What neither one models is an AHRS's errors: the orientation is perfect, with no lag, no tilt error while accelerating and no yaw drift. You add those yourself, using noise models, delay and domain randomization.
+
+A useful shortcut: the TM151's Gravity output (command 36) is the same quantity as projected_gravity_b, the gravity direction in the sensor frame. In your ImuAssistant screenshot it read (0, 0, −1.00) lying flat, the same value Isaac Lab gives at rest. So on the real robot, the AHRS output can feed the policy almost directly.
+
+Steps
+Step 1: Decide the observations (this drives everything else)
+A TWIP balancing on a body velocity command needs:
+
+Projected gravity (pitch and roll information), from the TM151 Gravity output
+Gyro (pitch rate, yaw rate), from TM151 Raw Data
+Wheel joint velocities, from the encoders
+The velocity command (forward v, yaw rate ω) and the last action
+Leave out yaw and world orientation. Balancing doesn't need them, and yaw is exactly what drifts with the magnetometer off. If the command is in the body frame, nothing in the policy depends on heading. That also means you can keep the magnetometer off, which you want anyway next to motors.
+
+Step 2: Set up the sensors in the scene
+
+from isaaclab.sensors import ImuCfg, PvaCfg
+
+imu = ImuCfg(
+    prim_path="{ENV_REGEX_NS}/Robot/base",
+    update_period=0.01,                       # match the TM151 output rate you choose (100 Hz here)
+    offset=ImuCfg.OffsetCfg(pos=(0.0, 0.0, 0.05), rot=(0.0, 0.0, 0.0, 1.0)),  # real mounting position/rotation
+)
+ahrs = PvaCfg(prim_path="{ENV_REGEX_NS}/Robot/base", update_period=0.01, offset=...)  # same offset
+Quaternions in 3.0 are (x, y, z, w), not (w, x, y, z) as in older versions.
+
+Step 3: Make the AHRS imperfect in simulation
+Attach noise to the observation terms:
+
+
+from isaaclab.utils.noise import GaussianNoiseCfg as Gnoise, NoiseModelWithAdditiveBiasCfg
+
+ang_vel = ObsTerm(func=mdp.imu_ang_vel, params={"asset_cfg": SceneEntityCfg("imu")},
+                  noise=NoiseModelWithAdditiveBiasCfg(noise_cfg=Gnoise(std=0.01),
+                                                      bias_noise_cfg=Gnoise(std=0.005)))
+gravity = ObsTerm(func=mdp.pva_projected_gravity, params={"asset_cfg": SceneEntityCfg("ahrs")},
+                  noise=Gnoise(std=0.01))   # ~0.6° tilt error (datasheet: <0.6° RMS static)
+Then cover the errors that noise alone misses:
+
+Filter lag and latency. Write a small class-based observation term that holds a few-step buffer, and randomize the delay (for example 0–2 steps). Measure the real end-to-end delay so you know the range.
+Tilt error during acceleration. An AHRS briefly mis-tilts when the robot accelerates. Model it by adding a small term proportional to lin_acc_b to the projected gravity, or simply with larger noise.
+Mounting error. Randomize the IMU offset rotation by ±1–2°.
+Get the real noise numbers by logging the TM151 sitting still for a few minutes with your existing SerialReader. The standard deviation of the gyro and gravity readings gives the noise values; the mean of the gyro gives the bias.
+
+Step 4: Body linear velocity
+For a TWIP, wheel odometry already gives you most of it with simple kinematics:
+
+
+wheel ground speed = r · (encoder joint rate + body pitch rate)   # encoders measure relative to the body
+v_forward = average of left and right
+yaw rate  = take from the gyro (better than the left/right wheel difference)
+The pitch-rate term matters: when the body rocks, the encoders register motion even though the wheel isn't moving across the ground.
+
+The Kalman filter only earns its place if you need to handle wheel slip or noisy, coarse encoders:
+
+State: [v, accelerometer bias]
+Predict: with accelerometer acceleration along the forward axis, after removing gravity using the AHRS gravity vector
+Update: with the wheel odometry speed above. Increase the measurement noise R when the two disagree, which is a sign of slip.
+I'd stage it in two phases:
+
+Train without a velocity estimate first. Give the actor wheel velocities and the gyro and let it work out velocity itself. Use asymmetric actor-critic: the critic gets the true base_lin_vel, while rewards always use ground truth. rsl_rl supports this with a separate critic observation group.
+Add the estimator only if tracking is poor on hardware. In that case, implement the same estimator in torch as an observation term, so the policy trains on exactly what the robot will compute. Model encoder quantization (counts per revolution and the velocity computation method) in simulation too.
+Step 5: Configure the TM151 to match
+In ImuAssistant, tick Raw Data + Gravity (Quaternion optional) and USB 2.0, then Save Settings.
+Set the output rate to at least the policy rate, for example 100 Hz with a 50 Hz policy. For 200 Hz the datasheet recommends 460800 baud.
+Step 6: Line up the axes (this is where sim-to-real usually breaks)
+In your ImuAssistant screenshot, the accelerometer read z = −1 g lying flat. Isaac Lab's lin_acc_b gives +g upward at rest. So the TM151 either has z pointing down or uses the opposite sign. Before training, do a tilt test: tip the IMU nose-down, roll it right and rotate it left, and write down the sign of every axis for both the gyro and gravity outputs. Then build one fixed axis mapping from TM151 to the robot's base frame and apply it identically everywhere. Also confirm the gravity-output convention matches projected_gravity_b when tilted, not only when flat.
+
+Step 7: Validate before deploying
+Replay real logs (TM151 + encoders) through the deployment observation code and compare against the same motions in simulation: the signs, the scales, and the delay (from cross-correlating the gyro signals).
+
+The order I'd go in: the Step 6 axis test, Step 3 noise measurement with your current scripts, then train with Steps 1–3 and the asymmetric critic, and only build the Kalman filter if real-robot velocity tracking needs it. I can start with any of these. The quickest useful one is a script that logs the TM151 sitting still and prints the noise and bias numbers to plug into the Step 3 config.

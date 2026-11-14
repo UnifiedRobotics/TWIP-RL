@@ -13,14 +13,17 @@ if TYPE_CHECKING:
 
 
 class VelocityPlot:
-    """Live-updating plot of commanded vs. estimated vs. ground-truth body velocity.
+    """Live-updating plot of commanded vs. estimated vs. ground-truth body velocity, plus the
+    policy's actions.
 
     Tracks a single environment (``env_idx``) over a rolling time window. The "estimated"
     traces are read straight from the policy's own observations (``lin_vel_term`` --
     whichever body-velocity estimator is currently wired into ``ObservationsCfg``, e.g.
-    `kalman_body_lin_vel`, and ``ang_vel_term`` -- the raw IMU yaw rate), read via the
+    `wheel_imu_lin_vel_x`, and ``ang_vel_term`` -- the IMU yaw rate), read via the
     observation manager's cached buffer so nothing is recomputed or perturbed. Ground
-    truth comes directly from the simulator's rigid-body state, for reference only.
+    truth comes from the "base" PVA (base_link axes) if the scene has one, else the robot's root
+    (body_link), for reference only. The actions are each action term's processed actions
+    (after scale and offset, e.g. wheel velocity targets [rad/s]), one trace per action dimension.
 
     Works with any actor driving `env.step()` -- a trained policy, a zero/random agent, or
     scripted actions -- since it only reads the observation manager and scene, not the agent.
@@ -34,7 +37,7 @@ class VelocityPlot:
         env: "ManagerBasedRLEnv",
         env_idx: int = 0,
         window_s: float = 10.0,
-        lin_vel_term: str = "lin_vel",
+        lin_vel_term: str = "body_linear_velocity_x",
         ang_vel_term: str = "imu_angular_velocity",
         redraw_hz: float = 5.0,
     ):
@@ -59,13 +62,25 @@ class VelocityPlot:
         self._meas_ang = deque(maxlen=maxlen)
         self._true_ang = deque(maxlen=maxlen)
 
-        plt.ion()
-        self._fig, (self._ax_lin, self._ax_ang) = plt.subplots(2, 1, figsize=(8, 6), sharex=True)
-        self._fig.suptitle(f"env {env_idx}: commanded vs. body velocity")
+        # one label per action dimension: the joint name if the term has them, else term[i]
+        action_manager = env.action_manager
+        self._action_terms = [action_manager.get_term(name) for name in action_manager.active_terms]
+        self._action_labels = []
+        for name, term in zip(action_manager.active_terms, self._action_terms):
+            joint_names = getattr(term, "_joint_names", None)
+            if joint_names is not None and len(joint_names) == term.action_dim:
+                self._action_labels += list(joint_names)
+            else:
+                self._action_labels += [f"{name}[{i}]" for i in range(term.action_dim)]
+        self._actions = [deque(maxlen=maxlen) for _ in self._action_labels]
 
-        (self._line_cmd_lin,) = self._ax_lin.plot([], [], "--", label="command v_y")
-        (self._line_est_lin,) = self._ax_lin.plot([], [], "-", label=f"{lin_vel_term} v_y")
-        (self._line_true_lin,) = self._ax_lin.plot([], [], ":", label="ground truth v_y")
+        plt.ion()
+        self._fig, (self._ax_lin, self._ax_ang, self._ax_act) = plt.subplots(3, 1, figsize=(8, 8), sharex=True)
+        self._fig.suptitle(f"env {env_idx}: commanded vs. body velocity, policy actions")
+
+        (self._line_cmd_lin,) = self._ax_lin.plot([], [], "--", label="command v_x")
+        (self._line_est_lin,) = self._ax_lin.plot([], [], "-", label=f"{lin_vel_term} v_x")
+        (self._line_true_lin,) = self._ax_lin.plot([], [], ":", label="ground truth v_x")
         self._ax_lin.set_ylabel("forward velocity [m/s]")
         self._ax_lin.legend(loc="upper right")
         self._ax_lin.grid(True, alpha=0.3)
@@ -74,9 +89,14 @@ class VelocityPlot:
         (self._line_meas_ang,) = self._ax_ang.plot([], [], "-", label=f"{ang_vel_term} yaw rate")
         (self._line_true_ang,) = self._ax_ang.plot([], [], ":", label="ground truth yaw rate")
         self._ax_ang.set_ylabel("yaw rate [rad/s]")
-        self._ax_ang.set_xlabel("time [s]")
         self._ax_ang.legend(loc="upper right")
         self._ax_ang.grid(True, alpha=0.3)
+
+        self._line_actions = [self._ax_act.plot([], [], "-", label=label)[0] for label in self._action_labels]
+        self._ax_act.set_ylabel("action (scaled)")
+        self._ax_act.set_xlabel("time [s]")
+        self._ax_act.legend(loc="upper right")
+        self._ax_act.grid(True, alpha=0.3)
 
         self._fig.tight_layout()
 
@@ -86,22 +106,32 @@ class VelocityPlot:
         idx = self._env_idx
         terms = dict(self._env.observation_manager.get_active_iterable_terms(idx))
 
-        cmd = terms["policy-velocity_commands"]  # [lin_vel_x, lin_vel_y, ang_vel_z]
-        est_lin = terms[f"policy-{self._lin_vel_term}"]  # [v_y, (v_z)]
+        cmd = terms["policy-velocity_commands"]  # [lin_vel_x, lin_vel_y, ang_vel_z], base_link
+        est_lin = terms[f"policy-{self._lin_vel_term}"]  # [v_x]
         meas_ang = terms[f"policy-{self._ang_vel_term}"]  # [x, y, z]
 
-        robot = self._env.scene["robot"]
-        true_lin = robot.data.root_lin_vel_b.torch[idx]
-        true_ang = robot.data.root_ang_vel_b.torch[idx]
+        # ground truth: the wheel axle in base_link axes (the "base" PVA) if the scene has it,
+        # otherwise the articulation root (body_link)
+        if "base" in self._env.scene.keys():
+            base = self._env.scene["base"].data
+            true_lin = base.lin_vel_b.torch[idx]
+            true_ang = base.ang_vel_b.torch[idx]
+        else:
+            root = self._env.scene["robot"].data
+            true_lin = root.root_lin_vel_b.torch[idx]
+            true_ang = root.root_ang_vel_b.torch[idx]
 
         self._time += self._dt
         self._t.append(self._time)
-        self._cmd_lin.append(cmd[1])
+        self._cmd_lin.append(cmd[0])
         self._est_lin.append(est_lin[0])
-        self._true_lin.append(true_lin[1].item())
+        self._true_lin.append(true_lin[0].item())
         self._cmd_ang.append(cmd[2])
         self._meas_ang.append(meas_ang[2])
         self._true_ang.append(true_ang[2].item())
+        actions = [v for term in self._action_terms for v in term.processed_actions[idx].tolist()]
+        for buf, value in zip(self._actions, actions):
+            buf.append(value)
 
         self._steps += 1
         if self._steps % self._redraw_every:
@@ -114,8 +144,10 @@ class VelocityPlot:
         self._line_cmd_ang.set_data(t, self._cmd_ang)
         self._line_meas_ang.set_data(t, self._meas_ang)
         self._line_true_ang.set_data(t, self._true_ang)
+        for line, buf in zip(self._line_actions, self._actions):
+            line.set_data(t, buf)
 
-        for ax in (self._ax_lin, self._ax_ang):
+        for ax in (self._ax_lin, self._ax_ang, self._ax_act):
             ax.relim()
             ax.autoscale_view()
 

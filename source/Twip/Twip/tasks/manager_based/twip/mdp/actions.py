@@ -9,7 +9,6 @@ from isaaclab.envs.mdp.actions.joint_actions import JointVelocityAction
 from isaaclab.utils.buffers import DelayBuffer
 
 from .actions_cfg import seconds_to_steps
-from .observations import sensor_sync_physics_step, sensor_sync_reset
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
@@ -23,11 +22,6 @@ class DelayedJointVelocityAction(JointVelocityAction):
     Emulates the deployed loop's latency (IMU -> estimator -> policy -> CAN -> motor): each
     environment samples a delay in [`min_delay_s`, `max_delay_s`] at reset, and every physics
     substep applies the processed action from that many physics steps ago.
-
-    `apply_actions` is the only hook Isaac Lab calls once per physics substep (inside the
-    decimation loop, with sensors already updated for the previous substep), so it also advances
-    the sensor sync (`mdp.observations.TwipSensorSync`) at physics rate. `reset` is
-    called on every env reset, so it also flags the reset envs to the sensor sync.
     """
 
     cfg: DelayedJointVelocityActionCfg
@@ -58,10 +52,7 @@ class DelayedJointVelocityAction(JointVelocityAction):
         super().reset(env_ids)
         self._delay_buffer.reset(env_ids)
         self._sample_delays(env_ids)
-        sensor_sync_reset(self._env, env_ids)
 
     def apply_actions(self):
-        sensor_sync_physics_step(self._env)
-
         delayed_actions = self._delay_buffer.compute(self.processed_actions)
         self._asset.set_joint_velocity_target_index(target=delayed_actions, joint_ids=self._joint_ids)

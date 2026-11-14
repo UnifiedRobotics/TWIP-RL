@@ -5,49 +5,25 @@
 
 from __future__ import annotations
 
-import math
-from typing import TYPE_CHECKING
-
 import torch
 
 import isaaclab.utils.math as math_utils
 
-if TYPE_CHECKING:
-    from Twip.tasks.manager_based.twip.mdp.observations import WheelImuVelocityKalmanFilter
-
-# The sim/policy body frame convention is X=lateral (wheel axle), Y=forward, Z=up -- not
-# REP-103 (X=forward). ROS's `base_link` is defined in urdf/robot_core.xacro as a bare virtual
-# root, related to `chassis_link` (which *is* in the native sim convention) by a fixed
-# `chassis_joint` with `rpy="0 0 <CHASSIS_YAW_OFFSET_RAD>"`. This constant must always match
-# that xacro value exactly -- it's what lets this publisher re-express the sim's native-frame
-# orientation (`kf.q_wb`) as `base_link`'s REP-103-facing orientation before publishing.
-#
-# Sign is genuinely ambiguous without empirical testing (see the plan / xacro comment): verify
-# by commanding a small sustained +linear.x via /cmd_vel and confirming in rviz2 that
-# base_link's drawn +X axis points the direction the robot actually drives; flip the sign here
-# *and* in the xacro together if not.
-CHASSIS_YAW_OFFSET_RAD = math.pi / 2
-
 
 class OdomPublisher:
-    """Publishes ``nav_msgs/Odometry`` + broadcasts ``odom -> base_link`` TF from the same
-    wheel+IMU Kalman filter/orientation estimate already computed elsewhere (the policy's own
-    observations in the gym-based scripts via ``mdp.kalman_body_lin_vel``, or the standalone
-    launcher's own instance -- see ``mdp.observations.get_kalman_filter`` for the gym-based
-    lookup). Nothing is recomputed here -- this just reads the given filter's current state.
+    """Publishes ``nav_msgs/Odometry`` + broadcasts ``odom -> base_link`` TF from the robot's own
+    sensing, as the deployed state estimator does: the Kalman-filtered forward speed
+    (``mdp.find_lin_vel_estimator``) and the IMU orientation. Both are already in base_link
+    axes (X forward, Y left, Z up), so no frame correction is needed. Nothing is recomputed here.
 
-    Body-frame forward speed (index 0 of the filter's state, see ``WheelImuVelocityKalmanFilter``)
-    is projected into world-frame (x, y) using a **yaw-only** rotation of the filter's estimated
-    orientation, not the full (pitch/roll-including) orientation -- TWIP pitches continuously as
-    part of normal balancing, and rotating by the full orientation would project part of the
-    forward speed onto world Z, shrinking the XY component by roughly cos(pitch): a systematic,
-    acceleration-correlated odometry error rather than ordinary drift. The full orientation is
-    still used for the published pose/TF orientation field (after the fixed
-    ``CHASSIS_YAW_OFFSET_RAD`` correction, see above), which should reflect the robot's real
-    (pitched) attitude in ``base_link``'s (REP-103) convention rather than the sim's native one.
+    Forward speed is projected into world-frame (x, y) using a **yaw-only** rotation of the IMU
+    orientation, not the full (pitch/roll-including) one -- the TWIP pitches continuously while
+    balancing, and the full rotation would project part of the forward speed onto world Z,
+    shrinking the XY component by roughly cos(pitch). The full orientation is still published as
+    the pose/TF orientation.
 
-    Single-environment only (mirrors the deployment script's ``--num_envs 1`` requirement --
-    world-frame dead-reckoning odometry isn't meaningful batched across parallel envs).
+    Single-environment only (world-frame dead-reckoning odometry isn't meaningful batched across
+    parallel envs).
     """
 
     def __init__(
@@ -66,10 +42,6 @@ class OdomPublisher:
         self._base_frame = base_frame
         self._x = 0.0
         self._y = 0.0
-        # -CHASSIS_YAW_OFFSET_RAD: chassis_joint's rpy is chassis_link's orientation relative
-        # to base_link (child relative to parent), so undoing it to express a chassis-frame
-        # quantity in base_link's frame requires the inverse rotation. See CHASSIS_YAW_OFFSET_RAD.
-        self._q_correction = None  # lazily built on first publish() call (needs a torch device)
         # Cached (qx, qy, qz, qw) from the most recent publish() call, for broadcast_tf() to
         # re-stamp without recomputing the pose estimate itself.
         self._last_orientation = None
@@ -89,29 +61,18 @@ class OdomPublisher:
         """
         return self._x, self._y
 
-    def publish(self, kf: "WheelImuVelocityKalmanFilter", dt: float, yaw_rate: float) -> None:
-        """kf: the Kalman filter/orientation estimator instance to read from. dt: seconds since
-        the last publish() call. yaw_rate: raw IMU angular velocity about Z (body frame), for
-        the published twist -- not recomputed here, since it's not something the Kalman filter
-        itself estimates (only gravity-compensated forward/vertical velocity is)."""
-        if self._q_correction is None:
-            self._q_correction = math_utils.quat_from_angle_axis(
-                torch.tensor([-CHASSIS_YAW_OFFSET_RAD], device=kf.q_wb.device),
-                torch.tensor([[0.0, 0.0, 1.0]], device=kf.q_wb.device),
-            )
-
-        v_y = kf.x[0, 0].item()
-        q_wb = kf.q_wb[:1]
+    def publish(self, v_x: float, q_wb: torch.Tensor, yaw_rate: float, dt: float) -> None:
+        """v_x: Kalman forward speed [m/s]. q_wb: IMU orientation, body -> world, XYZW, shape (1, 4).
+        yaw_rate: IMU yaw rate [rad/s]. dt: seconds since the last publish()."""
 
         body_vec = torch.zeros(1, 3, device=q_wb.device)
-        body_vec[0, 1] = v_y
+        body_vec[0, 0] = v_x
         world_vec = math_utils.quat_apply_yaw(q_wb, body_vec)[0]
 
         self._x += world_vec[0].item() * dt
         self._y += world_vec[1].item() * dt
 
-        q_base_link = math_utils.quat_mul(q_wb, self._q_correction)
-        qx, qy, qz, qw = (v.item() for v in q_base_link[0])
+        qx, qy, qz, qw = (v.item() for v in q_wb[0])
         self._last_orientation = (qx, qy, qz, qw)
 
         from Twip.utils.sim_time import stamp_now
@@ -128,7 +89,7 @@ class OdomPublisher:
         odom.pose.pose.orientation.y = qy
         odom.pose.pose.orientation.z = qz
         odom.pose.pose.orientation.w = qw
-        odom.twist.twist.linear.x = v_y
+        odom.twist.twist.linear.x = v_x
         odom.twist.twist.angular.z = yaw_rate
         self._odom_pub.publish(odom)
 

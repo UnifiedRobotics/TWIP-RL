@@ -44,7 +44,7 @@ from builtin_interfaces.msg import Time
 _clock_node = None
 # Own executor rather than rclpy.spin_once(node): the global one is shared with every other
 # node in the process (e.g. teleop's /cmd_vel subscriber), and this node's constantly-ready
-# /clock subscription starves them of delivery. See scripts/isaacsim/include/teleop.py.
+# /clock subscription starves them of delivery. See TWIP-ROS2 twip_isaacsim_bridge (include/teleop.py).
 _clock_executor = None
 _latest_sim_time = 0.0
 _received_clock = False

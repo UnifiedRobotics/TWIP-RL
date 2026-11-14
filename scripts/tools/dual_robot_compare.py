@@ -10,23 +10,27 @@
 
 Both robots are held upright at their spawn poses until the ROS policy is running (first /joint_commands
 + 1 s), then released at the same instant with both estimators reset, so neither starts from a fall.
-Both follow the same /cmd_vel. Startup randomization and pushes are off, so both robots are
+Both follow the same /cmd_vel: its yaw rate is the heading-hold reference of the Isaac Lab robot's
+command term, so run twip_policy with heading_hold (and the same gains) for a like-for-like comparison.
+Frames: base_link axes (X forward, Y left, Z up) throughout; the "ros" robot's /imu is published
+like tm151_node's (orientation + specific force, from a noise-free PVA on its imu_link). Startup randomization and pushes are off, so both robots are
 physically identical. Env resets are off too (an env reset would also teleport the ROS robot); each
 robot respawns upright on its own after a real fall (tilt > 40 deg for 1 s); the ROS robot's respawn
 also calls /state_estimator/reset and /twip_policy/enable, like the bridge.
 
 Recording (written on exit to --out): <stamp>_isaaclab.npz and <stamp>_ros.npz, with
-  phys_*  every physics step: time, true position, orientation (xyzw), body linear/angular velocity,
-          lean (+ forward) and tilt [deg], wheel position/velocity/velocity target, IMU gyro/accel
-  ctrl_*  every control step: time, command, estimated gravity / lean / v_y (+ observation, action for
-          "isaaclab"; for "ros" from /body_states, with the gyro/accel it carried)
+  phys_*  every physics step: time, true position, base_link orientation (xyzw), body linear/angular
+          velocity (base_link axes), lean (+ forward) and tilt [deg], wheel position/velocity/velocity
+          target, IMU gyro/accel (specific force)
+  ctrl_*  every control step: time, command, v_x estimate (+ observation, action, IMU gravity / lean
+          for "isaaclab"; for "ros" from /body_states)
   cmd_*   "ros" only: every /joint_commands (receive sim time, stamp, action = velocity / scale)
   falls   sim times of respawns
 
 Run (shell with ROS 2 and the workspace sourced, Isaac Lab venv):
     python scripts/tools/dual_robot_compare.py --checkpoint logs/skrl/twip/<run>/checkpoints/best_agent.pt
 and the ROS stack without its own simulator:
-    ros2 launch twip bringup.launch.py use_sim_time:=true start_sim:=false control_rate:=60 \\
+    ros2 launch twip bringup.launch.py use_sim_time:=true start_sim:=false sensor_rate:=100 control_rate:=50 \\
         checkpoint:=<same checkpoint, absolute path> gamepad:=ps4
 Stop with Ctrl-C (or --duration); the recordings are also autosaved every --autosave sim seconds.
 """
@@ -79,19 +83,18 @@ from std_srvs.srv import SetBool, Trigger  # noqa: E402
 from twip_msgs.msg import StateEstimate  # noqa: E402
 
 import Twip.tasks  # noqa: E402,F401
-from isaaclab.sensors import ImuCfg  # noqa: E402
+from isaaclab.sensors import PvaCfg  # noqa: E402
 from Twip.tasks.manager_based.twip.mdp import observations as twip_obs  # noqa: E402
 from Twip.tasks.manager_based.twip.twip_articu_cfg import TWIP_CFG  # noqa: E402
 from Twip.tasks.manager_based.twip.twip_env_cfg import TwipEnvCfg_PLAY  # noqa: E402
 
 sys.path.insert(0, os.path.expanduser("~/ros2_ws/src/TWIP-ROS2/twip_controller"))
 from twip_controller.policy import TwipPolicy  # noqa: E402
-from twip_controller.obs_layout import find_env_yaml, load_layout, projected_gravity  # noqa: E402
+from twip_controller.obs_layout import compensated_acceleration, find_env_yaml, load_layout, projected_gravity  # noqa: E402
 
 sys.path.insert(0, os.path.expanduser("~/ros2_ws/src/TWIP-ROS2/twip_state_estimator"))
 import yaml  # noqa: E402
-from twip_state_estimator.estimation import (  # noqa: E402
-    OrientationEstimator, WheelImuVelocityKalmanFilter, imu_motion_acceleration, wheel_forward_speed)
+from twip_state_estimator.estimation import WheelImuVelocityKalmanFilter, compensate_gravity  # noqa: E402
 
 WHEELS = ["left_wheel_joint", "right_wheel_joint"]
 SENSOR_QOS = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=10)
@@ -100,9 +103,11 @@ SENSOR_QOS = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=Histo
 cfg = TwipEnvCfg_PLAY()
 cfg.scene.num_envs = 1
 cfg.scene.robot_ros = TWIP_CFG.replace(
-    prim_path="{ENV_REGEX_NS}/RobotRos", init_state=TWIP_CFG.init_state.replace(pos=(0.0, args.spacing, 0.05))
+    prim_path="{ENV_REGEX_NS}/RobotRos",
+    init_state=TWIP_CFG.init_state.replace(pos=(0.0, args.spacing, TWIP_CFG.init_state.pos[2])),
 )
-cfg.scene.imu_ros = ImuCfg(prim_path="{ENV_REGEX_NS}/RobotRos/Geometry/base_link/chassis_link/body_link/imu_link")
+cfg.scene.imu_ros = PvaCfg(prim_path="{ENV_REGEX_NS}/RobotRos/Geometry/base_link/body_link/imu_link")
+cfg.scene.base_ros = cfg.scene.base.replace(prim_path="{ENV_REGEX_NS}/RobotRos/Geometry/base_link/body_link/imu_link")
 for name in ("physics_material", "randomize_body_mass", "randomize_wheel_mass", "randomize_body_inertia",
              "randomize_body_com", "randomize_actuator_gains", "randomize_wheel_joint_params", "push_robot"):
     setattr(cfg.events, name, None)
@@ -119,6 +124,7 @@ base = env.unwrapped
 dt = base.physics_dt
 robot_a, robot_b = base.scene["robot"], base.scene["robot_ros"]
 imu_b = base.scene["imu_ros"]
+base_a, base_b = base.scene["base"], base.scene["base_ros"]  # ground truth in base_link axes
 wid_a, _ = robot_a.find_joints(WHEELS, preserve_order=True)
 wid_b, _ = robot_b.find_joints(WHEELS, preserve_order=True)
 policy = TwipPolicy(args.checkpoint)
@@ -127,20 +133,19 @@ action_scale = float(cfg.actions.joint_velocity.scale)
 
 # ------------------------------------------------------------------ helpers
 def lean_tilt(proj_g):
-    """(lean about the axle, + forward; tilt from upright) [deg] from gravity in the body frame."""
+    """(lean about the axle, + forward; tilt from upright) [deg] from gravity in base_link axes."""
     g = proj_g[0]
-    lean = math.degrees(math.atan2(float(g[1]), float(-g[2])))
+    lean = math.degrees(math.atan2(float(g[0]), float(-g[2])))
     tilt = math.degrees(math.acos(max(-1.0, min(1.0, float(-g[2])))))
     return lean, tilt
 
 
-def truth(robot, wid):
-    d = robot.data
-    pg = d.projected_gravity_b.torch
-    lean, tilt = lean_tilt(pg)
+def truth(robot, base_sensor, wid):
+    d, s = robot.data, base_sensor.data
+    lean, tilt = lean_tilt(s.projected_gravity_b.torch)
     return {
-        "pos": d.root_pos_w.torch[0].cpu().numpy(), "quat": d.root_quat_w.torch[0].cpu().numpy(),
-        "lin_vel_b": d.root_lin_vel_b.torch[0].cpu().numpy(), "ang_vel_b": d.root_ang_vel_b.torch[0].cpu().numpy(),
+        "pos": s.pos_w.torch[0].cpu().numpy(), "quat": s.quat_w.torch[0].cpu().numpy(),
+        "lin_vel_b": s.lin_vel_b.torch[0].cpu().numpy(), "ang_vel_b": s.ang_vel_b.torch[0].cpu().numpy(),
         "lean": lean, "tilt": tilt,
         "wheel_pos": d.joint_pos.torch[0, wid].cpu().numpy(), "wheel_vel": d.joint_vel.torch[0, wid].cpu().numpy(),
         "wheel_target": d.joint_vel_target.torch[0, wid].cpu().numpy(),
@@ -236,17 +241,12 @@ class RosRobot(Node):
                           "action": self.target / action_scale})
 
     def _on_body_state(self, msg):
-        q = msg.orientation
-        g = np.array([-2 * (q.x * q.z - q.y * q.w), -2 * (q.y * q.z + q.x * q.w), -(1 - 2 * (q.x * q.x + q.y * q.y))])
         rec_b.add("ctrl", {"t": self.sim_time,
                            "stamp": msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
-                           "est_gravity": g, "est_lean": math.degrees(math.atan2(g[1], -g[2])),
-                           "est_v_y": msg.linear_velocity.y, "est_v_z": msg.linear_velocity.z,
-                           "gyro": [msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z],
-                           "accel": [msg.linear_acceleration.x, msg.linear_acceleration.y, msg.linear_acceleration.z],
-                           "command": [0.0, *self.cmd]})
+                           "est_v_x": msg.linear_velocity.x, "est_v_z": msg.linear_velocity.z,
+                           "command": [self.cmd[0], 0.0, self.cmd[1]]})
 
-    def publish_step(self, t, wheel_pos, wheel_vel, gyro, accel):
+    def publish_step(self, t, wheel_pos, wheel_vel, gyro, accel, quat):
         st = stamp(t)
         self.clock_pub.publish(Clock(clock=st))
         js = JointState()
@@ -260,7 +260,7 @@ class RosRobot(Node):
         imu.header.frame_id = "imu_link"
         imu.angular_velocity.x, imu.angular_velocity.y, imu.angular_velocity.z = (float(x) for x in gyro)
         imu.linear_acceleration.x, imu.linear_acceleration.y, imu.linear_acceleration.z = (float(x) for x in accel)
-        imu.orientation_covariance[0] = -1.0
+        imu.orientation.x, imu.orientation.y, imu.orientation.z, imu.orientation.w = (float(x) for x in quat)
         self.imu_pub.publish(imu)
 
     def wheel_target(self):
@@ -278,57 +278,42 @@ ros = RosRobot()
 
 
 class InProcessRos:
-    """The deployed estimator + policy, run in-process at physics rate (as tools/lockstep_eval.py does)."""
+    """The deployed estimator + policy, run in-process at physics rate (as TWIP-ROS2's
+    tools/lockstep_eval.py does): Kalman filter on the IMU-orientation-compensated acceleration,
+    observation built like twip_policy for a base_link checkpoint."""
 
     def __init__(self):
         with open(os.path.expanduser("~/ros2_ws/src/TWIP-ROS2/twip/config/real/twip_real.yaml")) as f:
             self.se = yaml.safe_load(f)["state_estimator"]["ros__parameters"]
-        self.mc = {t for t in self.se.get("motion_comp", []) if t}
-        self.offset = np.array(self.se.get("imu_offset", [0.0, 0.0626, 0.087]))
         self.layout = load_layout(find_env_yaml(args.checkpoint), policy.action_dim)
         self.reset()
 
     def reset(self):
         se = self.se
-        self.ori = OrientationEstimator(tilt_kp=float(se["tilt_kp"]), bias_ki=float(se["bias_ki"]),
-                                        accel_gate=float(se["accel_gate"]))
-        self.kf = WheelImuVelocityKalmanFilter(orientation=self.ori, process_noise_velocity=float(se["process_noise_velocity"]),
+        self.kf = WheelImuVelocityKalmanFilter(process_noise_velocity=float(se["process_noise_velocity"]),
                                                process_noise_bias=float(se["process_noise_bias"]),
                                                measurement_noise=float(se["measurement_noise"]))
         self.past = np.zeros((self.layout.action_history, 2))
-        self.prev_gyro = self.prev_qd = None
         self.pending = []  # (apply_at_step, action)
         self.target = np.zeros(2)
 
-    def step(self, k, gyro, accel, qd, cmd):
-        qd_mean = float(np.mean(qd))
-        if not self.ori.orientation_initialized:
-            self.ori.initialize_orientation_from_accel(accel)
-        else:
-            motion = None
-            if self.mc:
-                gd = np.zeros(3) if self.prev_gyro is None else (gyro - self.prev_gyro) / base.physics_dt
-                wa = 0.0 if self.prev_qd is None else -(qd_mean - self.prev_qd) * 0.05 / base.physics_dt
-                motion = imu_motion_acceleration(self.ori.q_wb, gyro, gd, wheel_forward_speed(qd_mean, gyro[0], 0.05),
-                                                 wa - gd[0] * 0.05, self.offset, forward="forward" in self.mc,
-                                                 turn="turn" in self.mc, lever_arm="lever_arm" in self.mc)
-            self.ori.integrate_gyro(gyro, base.physics_dt, accel, motion)
-        self.prev_gyro, self.prev_qd = gyro, qd_mean
-        if k % 2 == 0:  # control tick
-            lin_acc = self.ori.compensate_gravity(accel)
-            v = self.kf.kalman_update(lin_acc[1:3], -qd_mean * 0.05, 2 * base.physics_dt)
-            x, y, z, w = self.ori.q_wb
-            g = projected_gravity(x, y, z, w)
-            vals = {"gyro": gyro, "accel": accel, "vel_y": v[:1], "vel_yz": v, "gravity": g, "command": [0.0, *cmd],
+    def step(self, k, gyro, accel, quat, qd, cmd):
+        decimation = round(self.layout.control_dt / base.physics_dt) if self.layout.control_dt else 2
+        if k % decimation == 0:  # control tick
+            q = quat if quat[3] >= 0 else -quat
+            v = self.kf.kalman_update(compensate_gravity(q, accel)[[0, 2]], float(np.mean(qd)) * 0.05,
+                                      decimation * base.physics_dt)
+            g = projected_gravity(*q)
+            vals = {"gyro": gyro, "accel": accel, "accel_comp": compensated_acceleration(accel, *q), "quat": q,
+                    "gravity": g, "vel_fwd": v[:1], "vel_fwd_z": v, "command": [cmd[0], 0.0, cmd[1]],
                     "joint_vel": qd, "joint_pos": np.zeros(2), "actions": self.past.ravel()}
             obs = np.concatenate([np.asarray(vals[t.kind], float) for t in self.layout.terms])
             a = policy.act(obs).astype(float)
             self.past = np.roll(self.past, -1, 0)
             self.past[-1] = a
             self.pending.append((k + args.inprocess_delay, a))
-            rec_b.add("ctrl", {"t": k * base.physics_dt, "stamp": k * base.physics_dt, "est_gravity": g,
-                               "est_lean": math.degrees(math.atan2(g[1], -g[2])), "est_v_y": float(v[0]),
-                               "gyro": gyro, "accel": accel, "command": [0.0, *cmd]})
+            rec_b.add("ctrl", {"t": k * base.physics_dt, "stamp": k * base.physics_dt, "est_v_x": float(v[0]),
+                               "command": [cmd[0], 0.0, cmd[1]]})
             rec_b.add("cmd", {"t": (k + args.inprocess_delay - 1) * base.physics_dt, "stamp": k * base.physics_dt, "action": a})
         while self.pending and self.pending[0][0] <= k + 1:
             self.target = self.pending.pop(0)[1] * action_scale
@@ -363,11 +348,13 @@ def on_physics_step(dt: float):
     ros.sim_time = t
 
     # ---- ROS robot: sensors out (joint states before IMU, same step), latest command in
-    tb = truth(robot_b, wid_b)
+    tb = truth(robot_b, base_b, wid_b)
     gyro = imu_b.data.ang_vel_b.torch[0].cpu().numpy()  # read every step: finite-difference window = 1 step
-    accel = imu_b.data.lin_acc_b.torch[0].cpu().numpy()
+    # specific force, as the TM151 (after tm151_node) reports: coordinate acceleration minus gravity
+    accel = (imu_b.data.lin_acc_b.torch[0] - 9.81 * imu_b.data.projected_gravity_b.torch[0]).cpu().numpy()
+    quat = imu_b.data.quat_w.torch[0].cpu().numpy()
     wheel_pos = unwrap_b(tb["wheel_pos"])
-    ros.publish_step(t, wheel_pos, tb["wheel_vel"], gyro, accel)
+    ros.publish_step(t, wheel_pos, tb["wheel_vel"], gyro, accel, quat)
     if args.pace_per_step:
         ahead = t - (time.monotonic() - wall0)
         if ahead > 0:
@@ -376,7 +363,8 @@ def on_physics_step(dt: float):
         rclpy.spin_once(ros, timeout_sec=0.0)
     if inproc is not None:
         ros.first_cmd_t = 0.0 if ros.first_cmd_t is None else ros.first_cmd_t
-        tgt = inproc.step(sim_step, gyro.astype(float), accel.astype(float), tb["wheel_vel"].astype(float), ros.cmd)
+        tgt = inproc.step(sim_step, gyro.astype(float), accel.astype(float), quat.astype(float),
+                          tb["wheel_vel"].astype(float), ros.cmd)
     else:
         tgt = ros.wheel_target()
     target = torch.tensor(tgt, device=base.device, dtype=torch.float32).unsqueeze(0)
@@ -389,7 +377,6 @@ def on_physics_step(dt: float):
             released["t"] = t
             for rec in (rec_a, rec_b):
                 rec.falls = []
-            twip_obs.sensor_sync_reset(base, None)
             base.observation_manager.reset(torch.tensor([0], device=base.device))
             wrap_b["pos"] = None
             ros.reset_stack()
@@ -401,8 +388,8 @@ def on_physics_step(dt: float):
     rec_b.add("phys", {"t": t, **{k: v for k, v in tb.items()}, "wheel_pos_unwrapped": wheel_pos,
                        "imu_gyro": gyro, "imu_accel": accel})
 
-    # ---- Isaac Lab robot: truth + its (sensor-sync) IMU sample
-    ta = truth(robot_a, wid_a)
+    # ---- Isaac Lab robot: truth
+    ta = truth(robot_a, base_a, wid_a)
     rec_a.add("phys", {"t": t, **ta})
 
     # ---- falls: respawn upright after > 40 deg for 1 s
@@ -413,7 +400,6 @@ def on_physics_step(dt: float):
             rec.falls.append(t)
             respawn(robot, wid)
             if key == "a":
-                twip_obs.sensor_sync_reset(base, None)
                 base.observation_manager.reset(torch.tensor([0], device=base.device))
             else:
                 wrap_b["pos"] = None
@@ -448,22 +434,25 @@ def _request_stop(signum, frame):
 signal.signal(signal.SIGINT, _request_stop)
 paths = {"a": os.path.join(args.out, f"{run}_isaaclab.npz"), "b": os.path.join(args.out, f"{run}_ros.npz")}
 next_autosave = args.autosave
-sync = twip_obs.get_sensor_sync(base)
+estimator = twip_obs.find_lin_vel_estimator(base)
+pva = base.scene["pva"]
 print(f"[dual] Isaac Lab robot at the env origin, ROS robot at y=+{args.spacing} m. Waiting for the ROS stack "
       f"(bringup start_sim:=false). Ctrl-C to stop and save to {args.out}/{run}_*.npz")
 try:
     while True:  # until --duration or Ctrl-C (app.is_running() is False headless before the first step)
         cmd_lin, cmd_ang = ros.cmd
         term = base.command_manager.get_term("base_velocity")
-        term.vel_command_b[:, 0] = 0.0
-        term.vel_command_b[:, 1] = cmd_lin
-        term.vel_command_b[:, 2] = cmd_ang
+        term.vel_command_b[:, 0] = cmd_lin
+        term.vel_command_b[:, 1] = 0.0
+        term.ang_vel_ref[:] = cmd_ang  # heading-hold reference (the command term computes the yaw rate)
+        if not term.cfg.heading_hold:
+            term.vel_command_b[:, 2] = cmd_ang
         o = obs["policy"][0].cpu().numpy()
         action = policy.act(o)
-        g = sync.kf.projected_gravity()[0].cpu().numpy()
-        rec_a.add("ctrl", {"t": sim_step * dt, "command": [0.0, cmd_lin, cmd_ang], "obs": o,
-                           "action": action, "est_gravity": g, "est_lean": math.degrees(math.atan2(g[1], -g[2])),
-                           "est_v_y": float(sync.lin_vel[0, 0])})
+        g = pva.data.projected_gravity_b.torch[0].cpu().numpy()
+        rec_a.add("ctrl", {"t": sim_step * dt, "command": term.vel_command_b[0].cpu().numpy(), "obs": o,
+                           "action": action, "est_gravity": g, "est_lean": math.degrees(math.atan2(g[0], -g[2])),
+                           "est_v_x": float(estimator.lin_vel[0, 0])})
         obs, *_ = env.step(torch.tensor(action, device=base.device, dtype=torch.float32).unsqueeze(0))
         if args.realtime and not args.pace_per_step:
             ahead = (sim_step * dt - sim0) - (time.monotonic() - wall0)

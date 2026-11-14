@@ -5,8 +5,8 @@
         [--table] [--save out.png] [--no-show]
 
 Plots, over time since both robots were released, the commanded value, each robot's ground truth
-and each robot's estimate (what its policy observed) for: forward speed (estimator v_y), yaw rate
-(IMU) and lean (estimator orientation; no command). Respawns are marked. The figure is saved next to
+and each robot's estimate (what its policy observed) for: forward speed (Kalman v_x), yaw rate
+(IMU) and lean (IMU orientation, Isaac Lab robot; no command). Axes are base_link's (X forward). Respawns are marked. The figure is saved next to
 the recording (<stamp>_plot.png) and shown.
 
 --table also prints, per robot and time window: tilt-estimate error, wheel chatter (wheel-velocity
@@ -32,11 +32,12 @@ def metrics(d):
     t = d["phys_t"] - t0
     wheel_vel = d["phys_wheel_vel"]
     ang = d["phys_ang_vel_b"]
-    v_body = d["phys_lin_vel_b"][:, 1]
-    v_wheel = -(wheel_vel.mean(1) + ang[:, 0]) * WHEEL_RADIUS
+    v_body = d["phys_lin_vel_b"][:, 0]
+    # wheels turn about +Y (positive = forward), relative to the body pitching about the same axle
+    v_wheel = (wheel_vel.mean(1) + ang[:, 1]) * WHEEL_RADIUS
     true_lean = d["phys_lean"]
     ct = d["ctrl_t"] - t0
-    est = np.interp(ct, ct, d["ctrl_est_lean"])
+    est = d["ctrl_est_lean"] if "ctrl_est_lean" in d else np.full(len(ct), np.nan)
     true_at_ctrl = np.interp(ct, t, true_lean)
     cmd = d["ctrl_command"]
     rows = []
@@ -51,9 +52,9 @@ def metrics(d):
             "lean": true_lean[p].mean(), "lean_p95": np.percentile(np.abs(true_lean[p]), 95),
             "tilt_err": np.abs(est[c] - true_at_ctrl[c]).mean(),
             "chatter": chatter, "slip": np.abs(v_wheel[p] - v_body[p]).mean(),
-            "v_err": np.abs(np.interp(t[p], ct, cmd[:, 1]) - v_body[p]).mean(),
+            "v_err": np.abs(np.interp(t[p], ct, cmd[:, 0]) - v_body[p]).mean(),
             "w_err": np.abs(np.interp(t[p], ct, cmd[:, 2]) - ang[p, 2]).mean(),
-            "cmd": f"v {cmd[c, 1].mean():+.2f} w {cmd[c, 2].mean():+.2f}",
+            "cmd": f"v {cmd[c, 0].mean():+.2f} w {cmd[c, 2].mean():+.2f}",
         })
     return rows
 
@@ -82,10 +83,11 @@ def release_time(d):
 
 
 def estimate_yaw_rate(d):
-    """The yaw rate each policy observed: the IMU gyro z (Isaac Lab: from its observation vector)."""
-    if "ctrl_gyro" in d:
-        return d["ctrl_gyro"][:, 2]
-    return d["ctrl_obs"][:, 2]  # observation starts with imu_angular_velocity (x, y, z)
+    """The yaw rate each policy observed: the IMU gyro z (Isaac Lab: from its observation vector,
+    which starts with imu_angular_velocity; ROS: the published IMU at the control step's time)."""
+    if "ctrl_obs" in d:
+        return d["ctrl_obs"][:, 2]
+    return np.interp(d["ctrl_t"], d["phys_t"], d["phys_imu_gyro"][:, 2])
 
 
 def plot(prefix, save, show):
@@ -103,19 +105,20 @@ def plot(prefix, save, show):
     # command (identical for both robots: same /cmd_vel); from the Isaac Lab robot's control steps
     a = data["isaaclab"]
     ct = a["ctrl_t"] - t0
-    ax_v.plot(ct, a["ctrl_command"][:, 1], "k--", lw=1.2, label="command")
+    ax_v.plot(ct, a["ctrl_command"][:, 0], "k--", lw=1.2, label="command")
     ax_w.plot(ct, a["ctrl_command"][:, 2], "k--", lw=1.2, label="command")
 
     for name, label, color in ROBOTS:
         d = data[name]
         pt = d["phys_t"] - t0
         ct = d["ctrl_t"] - t0
-        ax_v.plot(pt, d["phys_lin_vel_b"][:, 1], color=color, lw=1.0, label=f"{label} truth")
-        ax_v.plot(ct, d["ctrl_est_v_y"], color=color, lw=1.0, ls=":", label=f"{label} estimate (v_y)")
+        ax_v.plot(pt, d["phys_lin_vel_b"][:, 0], color=color, lw=1.0, label=f"{label} truth")
+        ax_v.plot(ct, d["ctrl_est_v_x"], color=color, lw=1.0, ls=":", label=f"{label} estimate (v_x)")
         ax_w.plot(pt, d["phys_ang_vel_b"][:, 2], color=color, lw=1.0, label=f"{label} truth")
         ax_w.plot(ct, estimate_yaw_rate(d), color=color, lw=1.0, ls=":", label=f"{label} estimate (IMU)")
         ax_lean.plot(pt, d["phys_lean"], color=color, lw=1.0, label=f"{label} truth")
-        ax_lean.plot(ct, d["ctrl_est_lean"], color=color, lw=1.0, ls=":", label=f"{label} estimate")
+        if "ctrl_est_lean" in d:
+            ax_lean.plot(ct, d["ctrl_est_lean"], color=color, lw=1.0, ls=":", label=f"{label} IMU")
         for i, tf in enumerate(np.atleast_1d(d["falls"]) - t0):
             for ax in (ax_v, ax_w, ax_lean):
                 ax.axvline(tf, color=color, alpha=0.5, lw=1.5, label=f"{label} respawn" if (i == 0 and ax is ax_v) else None)

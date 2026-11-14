@@ -45,7 +45,7 @@ from isaaclab_tasks.utils import (
 )
 
 import Twip.tasks  # noqa: F401
-from Twip.tasks.manager_based.twip.mdp.observations import get_kalman_filter
+from Twip.tasks.manager_based.twip.mdp.observations import find_lin_vel_estimator
 from Twip.utils.ros_odom import OdomPublisher
 from Twip.utils.ros_teleop import TeleopVelocityCommand
 from Twip.utils.velocity_plot import VelocityPlot
@@ -190,7 +190,7 @@ def _add_environment_to_scene(env_cfg, usd_path: str):
 
 
 def _attach_lidar(base_env, config: str):
-    """Create an RTX lidar under the robot's existing `lidar_link` prim and attach a ROS 2
+    """Create an RTX lidar under the robot's `imu_link` prim (the v2 robot has no lidar_link) and attach a ROS 2
     LaserScan writer to it, mirroring
     IsaacSim/standalone_examples/api/isaacsim.ros2.bridge/rtx_lidar.py exactly (including its
     ``_read_laser_scan_metadata`` pattern -- the scan geometry is read off the prim rather
@@ -205,7 +205,8 @@ def _attach_lidar(base_env, config: str):
     from isaacsim.sensors.experimental.rtx import Lidar
 
     robot_prim_path = f"{base_env.scene.env_prim_paths[0]}/Robot"
-    lidar_path = f"{robot_prim_path}/Geometry/base_link/chassis_link/body_link/lidar_link/RtxLidar"
+    # The v2 robot has no lidar_link: the lidar is mounted on imu_link (base_link axes).
+    lidar_path = f"{robot_prim_path}/Geometry/base_link/body_link/imu_link/RtxLidar"
 
     # Create an RTX Lidar with FULL auxiliary output level so the GenericModelOutput buffer carries
     # every per-point metadata field (intensity, object ID, hit normal, ...). This sets
@@ -226,7 +227,7 @@ def _attach_lidar(base_env, config: str):
     writer = rep.writers.get("RtxLidarROS2PublishPointCloud")
     writer.initialize(
         topicName="point_cloud",
-        frameId="lidar_link",
+        frameId="imu_link",
         outputIntensity=True,
         outputObjectId=True,
     )
@@ -384,11 +385,15 @@ def main():
         print("[INFO] Odometry publishing on /odom")
 
         def _publish_odom():
-            kf = get_kalman_filter(base_env, "robot_imu")
-            if kf is None:
+            estimator = find_lin_vel_estimator(base_env)
+            if estimator is None:
                 return  # observation term hasn't run yet (e.g. before the first env.reset())
-            yaw_rate = base_env.scene["imu"].data.ang_vel_b.torch[0, 2].item()
-            odom_pub.publish(kf, base_env.step_dt, yaw_rate)
+            odom_pub.publish(
+                estimator.lin_vel[0, 0].item(),
+                base_env.scene["pva"].data.quat_w.torch[:1],
+                base_env.scene["imu"].data.ang_vel_b.torch[0, 2].item(),
+                base_env.step_dt,
+            )
 
         # reset environment
         obs, _ = env.reset()

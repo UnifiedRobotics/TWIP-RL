@@ -1,0 +1,16 @@
+{
+  "experiment": "full",
+  "source": "isaaclab",
+  "cmd_vx": 1.0,
+  "cmd_wz": 2.0,
+  "duration_s": 10.0,
+  "settle_s": 2.0,
+  "checkpoint": "/home/legion5/Projects/Twip/logs/skrl/twip/2026-10-25_18-04-40_ppo_torch/checkpoints/best_agent.pt",
+  "task": "Twip-Locomotion-Play",
+  "physics_dt": 0.01,
+  "control_dt": 0.02,
+  "action_scale": 33.5,
+  "fell": false,
+  "fall_t": null,
+  "rows": 1000
+}

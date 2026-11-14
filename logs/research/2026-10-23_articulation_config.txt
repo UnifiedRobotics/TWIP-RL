@@ -1,0 +1,52 @@
+For your TWIP real2sim work, the useful ones are:
+
+DCMotorCfg: matches your datasheet (22 N·m peak, 7.5 N·m nominal, 33.5 rad/s) 
+            and models the torque falling off at speed.
+
+DelayedPDActuatorCfg: worth considering if there's real latency between policy
+                    output and motor response (ROS 2 bridge, CAN bus, driver loop). 
+                    Balancing robots are very sensitive to delay. Training with a 
+                    random 1–N step delay often matters more for transfer than exact 
+                    torque limits. Its downside is that it doesn't have the DC motor 
+                    torque-speed curve.
+
+Actuator nets: only worth it if you log real wheel data (commanded vs. measured velocity 
+                and current) and train a model on it. That's the most accurate option 
+                and the most work.
+
+MLP (Multi-Layer Perceptron)
+
+The basic feedforward network: a stack of fully connected layers with nonlinearities between them.
+
+input vector → [Linear → ELU/ReLU] → [Linear → ELU/ReLU] → Linear → output
+It has no memory. Each prediction depends only on the current input.
+
+Actuators do depend on the past (motor inductance, gearbox backlash, controller lag), so you supply that history yourself as inputs. In ActuatorNetMLP that means the last few position errors and velocities:
+
+[pos_err(t), pos_err(t-1), pos_err(t-2), vel(t), vel(t-1), vel(t-2)] → torque(t)
+input_idx picks which past steps to use (e.g. [0, 2, 4]), and pos_scale, vel_scale, torque_scale normalize the inputs and output.
+
+Pros: simple, fast, easy to train.
+
+Cons: only remembers as far back as the history you supply.
+
+
+LSTM (Long Short-Term Memory)
+
+A recurrent network: it carries a hidden state from one step to the next, so it builds its own memory of the past.
+
+(input(t), hidden(t-1)) → LSTM cell → (torque(t), hidden(t))
+Each step it takes only the current error and velocity. Learned "gates" decide what to remember, forget and output.
+It can capture longer or variable effects you didn't hand-pick, such as heating, friction that depends on recent motion, or slow controller dynamics.
+In Isaac Lab, each environment keeps its own hidden state, and that state is reset when the environment resets.
+Pros: learns how much history matters on its own.
+Cons: slower, harder to train, and needs more data.
+
+
+
+How you'd use either for your TWIP:
+
+Collect data on the real robot: drive the wheels with varied commands (sine sweeps, steps, random) and log commanded velocity/position, measured velocity/position, and measured torque or motor current at a fixed rate. Ideally do this with the robot on the ground, so the load is realistic.
+Train offline (PyTorch) to predict measured torque from the command and state history.
+Export to TorchScript (.pt) and point network_file at it.
+Train your policy in sim: each step, the network outputs the torque the real motor would produce.

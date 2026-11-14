@@ -48,3 +48,27 @@ class TwipVelocityCommandCfg(UniformVelocityCommandCfg):
 
     yaw_vel_visualizer_cfg: VisualizationMarkersCfg = PURPLE_ARROW_X_MARKER_CFG
     """Configuration for the yaw-rate arrow marker."""
+
+    base_sensor_name: str = "base"
+    """PVA sensor giving the wheel axle in base_link axes (ground-truth velocity for the metrics and
+    arrows)."""
+
+    base_root_rot: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
+    """base_link's orientation relative to the articulation root (body_link), XYZW. Identity for the
+    v2 robot (base_link, body_link and imu_link share axes). Used for the heading."""
+
+    heading_hold: bool = True
+    """Hold heading: the sampled yaw rate (omega_ref) moves a target heading, and the command's yaw
+    rate is ``clip(omega_ref + heading_stiffness * wrap(target - heading), +-heading_max_rate)``. A
+    zero yaw-rate command then holds heading, so drift from disturbances shows up in the command and
+    the policy is rewarded for undoing it. Same law as TWIP-ROS2 twip_policy's ``heading_hold``."""
+
+    heading_stiffness: float = 1.0
+    """Heading error -> yaw-rate gain [1/s]; must equal twip_policy's ``heading_stiffness``."""
+
+    heading_max_rate: float = 2.0
+    """Bound on the commanded yaw rate [rad/s]; must equal twip_policy's ``heading_max_rate``."""
+
+    max_heading_error: float = 0.5
+    """Anti-windup: the target is kept within this of the heading [rad]; must equal twip_policy's
+    ``heading_max_error``."""

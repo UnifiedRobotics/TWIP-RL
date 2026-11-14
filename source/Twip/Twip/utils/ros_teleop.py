@@ -16,11 +16,11 @@ class TeleopVelocityCommand:
 
     Subscribes to *topic* (``geometry_msgs/msg/Twist``, as published by ``teleop_twist_joy``
     in the ``twip`` ROS 2 package's ``joystick.launch.py``) and maps ``linear.x`` ->
-    commanded forward speed and ``angular.z`` -> commanded yaw rate. Note: this task's
-    trained command convention puts forward speed in the *y* slot of the (x, y, yaw)
-    command vector -- the curriculum only ever ramps ``ranges.lin_vel_y``, the only
-    nonzero-weighted linear reward is ``track_lin_vel_y_exp``, and ``VelocityPlot`` reads
-    ``cmd[1]`` as "forward" -- so this class writes into index 1, not index 0.
+    commanded forward speed (command index 0, base_link x) and ``angular.z`` -> the yaw-rate
+    reference. With the command term's heading hold on, the yaw rate is the reference for the
+    heading-hold law (the commanded yaw rate then also corrects heading drift), as the deployed
+    twip_policy does; otherwise it is the commanded yaw rate itself. The term's own random
+    resampling is suppressed while teleoperating.
 
     Must be constructed after the ``isaacsim.ros2.bridge`` extension has been enabled
     (which itself requires a live ``SimulationApp``), since ``rclpy`` here is the
@@ -62,9 +62,20 @@ class TeleopVelocityCommand:
         """Spin once, then overwrite the ``base_velocity`` command with the latest Twist."""
         self.spin()
         term = env.command_manager.get_term(self._command_name)
-        term.vel_command_b[:, 0] = 0.0
-        term.vel_command_b[:, 1] = self._lin
-        term.vel_command_b[:, 2] = self._ang
+        term.time_left[:] = 1.0e9  # never resample a random command
+        term.is_standing_env[:] = False
+        term.vel_command_b[:, 0] = self._lin
+        term.vel_command_b[:, 1] = 0.0
+        if hasattr(term, "ang_vel_ref"):
+            # TwipVelocityCommand: the yaw rate feeds the heading-hold law when it is on
+            term.ang_vel_ref[:] = self._ang
+            if not term.cfg.heading_hold:
+                term.vel_command_b[:, 2] = self._ang
+        else:
+            # stock UniformVelocityCommand: stop heading control from overwriting the yaw rate
+            if hasattr(term, "is_heading_env"):
+                term.is_heading_env[:] = False
+            term.vel_command_b[:, 2] = self._ang
 
     def close(self) -> None:
         self._node.destroy_node()
