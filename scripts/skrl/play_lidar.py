@@ -39,6 +39,7 @@ import skrl
 import torch
 from packaging import version
 
+from isaaclab.app import add_launcher_args, launch_simulation
 from isaaclab.envs import DirectMARLEnvCfg
 from isaaclab.utils.dict import print_dict
 
@@ -46,9 +47,7 @@ from isaaclab_rl.utils.pretrained_checkpoint import get_published_pretrained_che
 
 import isaaclab_tasks  # noqa: F401
 from isaaclab_tasks.utils import (
-    add_launcher_args,
     get_checkpoint_path,
-    launch_simulation,
     resolve_task_config,
     setup_preset_cli,
 )
@@ -385,9 +384,13 @@ def main():
         # enable the ROS 2 bridge extension before the RTX lidar's ROS2 PointCloud2 writer is
         # attached -- it requires a live SimulationApp and the writer names to already be
         # registered.
-        import isaacsim.core.experimental.utils.app as app_utils
+        # Isaac Lab 3.0's Kit experience doesn't preload isaacsim.core.experimental.*, so enable the
+        # extensions through Kit's own extension manager.
+        import omni.kit.app
 
-        app_utils.enable_extension("isaacsim.ros2.bridge")
+        _ext_manager = omni.kit.app.get_app().get_extension_manager()
+        for _ext in ("isaacsim.ros2.bridge", "isaacsim.sensors.experimental.rtx"):
+            _ext_manager.set_extension_enabled_immediate(_ext, True)
 
         # Prevent isaacsim.core.throttling from silently killing the lidar writer after the
         # first timeline stop/pause (e.g. env.reset()). That extension's _on_stop/_on_pause
@@ -423,9 +426,9 @@ def main():
         # recovers: it streams a handful of messages, then goes silent. Must be set before
         # gym.make() below -- setting it later (e.g. in _attach_lidar(), which only runs after the
         # env already exists) is too late, since has_rtx_sensors has already been cached by then.
-        from isaaclab.app.settings_manager import get_settings_manager
+        from isaaclab.app import get_settings_manager
 
-        get_settings_manager().set_bool("/isaaclab/render/rtx_sensors", True)
+        get_settings_manager().set("/isaaclab/render/rtx_sensors", True)
 
         if args_cli.ml_framework.startswith("torch"):
             from skrl.utils.runner.torch import Runner

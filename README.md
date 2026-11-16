@@ -49,8 +49,10 @@ Both use the PPO agent config at `source/Twip/Twip/tasks/manager_based/twip/agen
 ### Train
 
 ```bash
-python scripts/skrl/train_skrl.py --task Twip-Locomotion-Train --headless
+python scripts/skrl/train.py --task Twip-Locomotion-Train
 ```
+
+Runs headless by default (Isaac Lab 3.0 removed `--headless`); add `--viz kit` to watch training.
 
 Useful flags: `--num_envs <N>` (override env count), `--seed <N>`, `--max_iterations <N>`
 (overrides the total timesteps from the agent config), `--video` (periodically record videos),
@@ -60,16 +62,17 @@ Checkpoints and logs are written under `logs/skrl/twip/<timestamp>_ppo_torch/`.
 
 ### Play
 
-Runs the most recently trained checkpoint (or one you specify) with the simulator UI visible:
+Runs the most recently trained checkpoint (or one you specify). `--viz kit` opens the simulator
+window; without it the run is headless (the default since Isaac Lab 3.0):
 
 ```bash
-python scripts/skrl/play_skrl.py --task Twip-Locomotion-Play --num_envs 4
+python scripts/skrl/play_skrl.py --task Twip-Locomotion-Play --num_envs 4 --viz kit
 ```
 
 To use a specific checkpoint instead of auto-discovering the latest one:
 
 ```bash
-python scripts/skrl/play_skrl.py --task Twip-Locomotion-Play --num_envs 4 \
+python scripts/skrl/play_skrl.py --task Twip-Locomotion-Play --num_envs 4 --viz kit \
     --checkpoint logs/skrl/twip/<timestamp>_ppo_torch/checkpoints/best_agent.pt
 ```
 
@@ -79,7 +82,7 @@ Add `--plot` to open a live matplotlib window for environment 0, comparing comma
 Kalman-estimated vs. simulator-ground-truth forward velocity and yaw rate:
 
 ```bash
-python scripts/skrl/play_skrl.py --task Twip-Locomotion-Play --num_envs 4 --plot
+python scripts/skrl/play_skrl.py --task Twip-Locomotion-Play --num_envs 4 --viz kit --plot
 ```
 
 
@@ -105,7 +108,7 @@ sampled every physics step (100 Hz):
 Isaac Lab (`--vx` / `--wz` default to the max of the command ranges):
 
 ```bash
-python scripts/skrl/run_experiments.py --task Twip-Locomotion-Play --headless \
+python scripts/skrl/run_experiments.py --task Twip-Locomotion-Play \
     --checkpoint logs/skrl/twip/<run>/checkpoints/best_agent.pt [--experiments stationary,full]
 ```
 

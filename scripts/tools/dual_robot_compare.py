@@ -62,9 +62,12 @@ AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 app = AppLauncher(args).app
 
-import isaacsim.core.experimental.utils.app as app_utils  # noqa: E402
+# Kit's own extension manager: Isaac Lab 3.0's Kit experience doesn't preload isaacsim.core.experimental.*
+import omni.kit.app  # noqa: E402
 
-app_utils.enable_extension("isaacsim.ros2.bridge")  # before rclpy is imported
+omni.kit.app.get_app().get_extension_manager().set_extension_enabled_immediate(
+    "isaacsim.ros2.bridge", True
+)  # before rclpy is imported
 
 import math  # noqa: E402
 import sys  # noqa: E402

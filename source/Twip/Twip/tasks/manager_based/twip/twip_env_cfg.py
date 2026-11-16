@@ -19,6 +19,7 @@ from isaaclab.managers import CurriculumTermCfg as CurrTerm
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.utils.configclass import configclass
 from isaaclab.sensors import PvaCfg, ImuCfg
+from isaaclab.visualizers import VisualizerCfg
 
 from . import mdp
 
@@ -329,8 +330,8 @@ class TwipEnvCfg(ManagerBasedRLEnvCfg):
         self.decimation = 2
         self.sim.render_interval = self.decimation
         self.episode_length_s = 20.0
-        # viewer settings
-        self.viewer.eye = (5.0, 0.0, 5.0)
+        # viewer settings (env_cfg.viewer is deprecated since Isaac Lab 3.0)
+        self.sim.default_visualizer_cfg = VisualizerCfg(eye=(5.0, 0.0, 5.0), lookat=(0.0, 0.0, 0.0))
         # simulation settings
         self.sim.dt = 1 / 100.0
         # update sensors every physics step: the IMU's acceleration is a finite difference over its

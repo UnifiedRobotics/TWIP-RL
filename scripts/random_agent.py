@@ -12,13 +12,12 @@ import sys
 import gymnasium as gym
 import torch
 
+from isaaclab.app import add_launcher_args, launch_simulation
 import isaaclab_tasks  # noqa: F401
 
 with contextlib.suppress(ImportError):
     import isaaclab_tasks_experimental  # noqa: F401
 from isaaclab_tasks.utils import (
-    add_launcher_args,
-    launch_simulation,
     resolve_task_config,
     setup_preset_cli,
 )

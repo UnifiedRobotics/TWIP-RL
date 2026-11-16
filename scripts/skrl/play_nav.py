@@ -30,6 +30,7 @@ import skrl
 import torch
 from packaging import version
 
+from isaaclab.app import add_launcher_args, launch_simulation
 from isaaclab.envs import DirectMARLEnvCfg
 from isaaclab.utils.dict import print_dict
 
@@ -37,9 +38,7 @@ from isaaclab_rl.utils.pretrained_checkpoint import get_published_pretrained_che
 
 import isaaclab_tasks  # noqa: F401
 from isaaclab_tasks.utils import (
-    add_launcher_args,
     get_checkpoint_path,
-    launch_simulation,
     resolve_task_config,
     setup_preset_cli,
 )
@@ -256,9 +255,13 @@ def main():
         # enable the ROS 2 bridge extension before TeleopVelocityCommand/OdomPublisher import
         # rclpy, and before the RTX lidar's ROS2 LaserScan writer is attached -- both require a
         # live SimulationApp and the writer names to already be registered.
-        import isaacsim.core.experimental.utils.app as app_utils
+        # Isaac Lab 3.0's Kit experience doesn't preload isaacsim.core.experimental.*, so enable the
+        # extensions through Kit's own extension manager.
+        import omni.kit.app
 
-        app_utils.enable_extension("isaacsim.ros2.bridge")
+        _ext_manager = omni.kit.app.get_app().get_extension_manager()
+        for _ext in ("isaacsim.ros2.bridge", "isaacsim.sensors.experimental.rtx"):
+            _ext_manager.set_extension_enabled_immediate(_ext, True)
 
         if args_cli.ml_framework.startswith("torch"):
             from skrl.utils.runner.torch import Runner

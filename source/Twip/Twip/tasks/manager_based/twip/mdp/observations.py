@@ -197,6 +197,9 @@ class wheel_imu_lin_vel_x(ManagerTermBase):
         )
         # resolve the wheel joint ids here: defaults not passed in cfg.params aren't resolved by the manager
         asset_cfg: SceneEntityCfg = params["asset_cfg"].copy()
+        # When asset_cfg comes from cfg.params the manager has already resolved it; Isaac Lab 3.0
+        # rejects re-resolving a cfg whose joint_ids are set, so re-derive them from the names.
+        asset_cfg.joint_ids = slice(None)
         asset_cfg.resolve(env.scene)
         self._wheel_ids = asset_cfg.joint_ids
         self._robot: Articulation = env.scene[asset_cfg.name]

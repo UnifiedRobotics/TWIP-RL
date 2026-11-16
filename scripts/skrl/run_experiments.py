@@ -28,7 +28,7 @@ evaluated before the step. PhysX solves the drive implicitly, and the wheel (I ~
 its target within a step, so effort_model overstates the real torque many times over: use effort.
 acc is the 1-physics-step finite difference of the joint velocity.
 
-    python scripts/skrl/run_experiments.py --task Twip-Locomotion-Play --headless \\
+    python scripts/skrl/run_experiments.py --task Twip-Locomotion-Play \\
         --checkpoint logs/skrl/twip/<run>/checkpoints/best_agent.pt [--experiments stationary,full]
 """
 
@@ -47,8 +47,10 @@ import skrl
 import torch
 from packaging import version
 
+from isaaclab.app import add_launcher_args, launch_simulation
+
 import isaaclab_tasks  # noqa: F401
-from isaaclab_tasks.utils import add_launcher_args, get_checkpoint_path, launch_simulation, resolve_task_config, setup_preset_cli
+from isaaclab_tasks.utils import get_checkpoint_path, resolve_task_config, setup_preset_cli
 
 import Twip.tasks  # noqa: F401
 

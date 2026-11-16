@@ -43,8 +43,11 @@ class DelayedJointVelocityAction(JointVelocityAction):
         """Current per-env action delay [physics steps]."""
         return self._delay_buffer.time_lags
 
-    def _sample_delays(self, env_ids: Sequence[int] | None):
-        num = self.num_envs if env_ids is None else len(env_ids)
+    def _sample_delays(self, env_ids: Sequence[int] | torch.Tensor | slice | None):
+        # Isaac Lab 3.0 passes slice(None) (not None) when every env resets, so count via indexing.
+        if env_ids is None:
+            env_ids = slice(None)
+        num = self._delay_buffer.time_lags[env_ids].shape[0]
         delays = torch.randint(self._min_delay, self._max_delay + 1, (num,), device=self.device, dtype=torch.int)
         self._delay_buffer.set_time_lag(delays, env_ids)
 
