@@ -26,6 +26,11 @@ Recording (written on exit to --out): <stamp>_isaaclab.npz and <stamp>_ros.npz, 
           for "isaaclab"; for "ros" from /body_states)
   cmd_*   "ros" only: every /joint_commands (receive sim time, stamp, action = velocity / scale)
   falls   sim times of respawns
+Timing (CLOCK_MONOTONIC wall seconds, comparable with tools/trace_timing.py on the host, see
+TWIP-ROS2's twip_isaacsim_bridge/tools/analyze_timing.py): phys_wall_hook / _pub / _spun ("ros": after
+the physics step, after publishing its sensors, after taking in callbacks), phys_cmd_stamp / _cmd_wall
+(the /joint_commands applied from this step on), cmd_wall, ctrl_wall (+ ctrl_infer_s, ctrl_step_s
+for "isaaclab": policy inference and env.step wall durations).
 
 Run (shell with ROS 2 and the workspace sourced, Isaac Lab venv):
     python scripts/tools/dual_robot_compare.py --checkpoint logs/skrl/twip/<run>/checkpoints/best_agent.pt
@@ -110,7 +115,10 @@ cfg.scene.robot_ros = TWIP_CFG.replace(
     init_state=TWIP_CFG.init_state.replace(pos=(0.0, args.spacing, TWIP_CFG.init_state.pos[2])),
 )
 cfg.scene.imu_ros = PvaCfg(prim_path="{ENV_REGEX_NS}/RobotRos/Geometry/base_link/body_link/imu_link")
-cfg.scene.base_ros = cfg.scene.base.replace(prim_path="{ENV_REGEX_NS}/RobotRos/Geometry/base_link/body_link/imu_link")
+# Ground truth: a noise-free PVA on imu_link (base_link axes). Older scenes had it as `base`; since the
+# Isaac Lab 3 migration the scene's `pva` (same prim) is that sensor.
+TRUTH = "base" if hasattr(cfg.scene, "base") else "pva"
+cfg.scene.base_ros = getattr(cfg.scene, TRUTH).replace(prim_path="{ENV_REGEX_NS}/RobotRos/Geometry/base_link/body_link/imu_link")
 for name in ("physics_material", "randomize_body_mass", "randomize_wheel_mass", "randomize_body_inertia",
              "randomize_body_com", "randomize_actuator_gains", "randomize_wheel_joint_params", "push_robot"):
     setattr(cfg.events, name, None)
@@ -127,7 +135,7 @@ base = env.unwrapped
 dt = base.physics_dt
 robot_a, robot_b = base.scene["robot"], base.scene["robot_ros"]
 imu_b = base.scene["imu_ros"]
-base_a, base_b = base.scene["base"], base.scene["base_ros"]  # ground truth in base_link axes
+base_a, base_b = base.scene[TRUTH], base.scene["base_ros"]  # ground truth in base_link axes
 wid_a, _ = robot_a.find_joints(WHEELS, preserve_order=True)
 wid_b, _ = robot_b.find_joints(WHEELS, preserve_order=True)
 policy = TwipPolicy(args.checkpoint)
@@ -214,6 +222,8 @@ class RosRobot(Node):
         self._cmd_rx = -1e9
         self.target = np.zeros(2)
         self.target_rx = -1e9
+        self.target_stamp = float("nan")
+        self.target_wall = float("nan")
         self.first_cmd_t = None
         self.sim_time = 0.0
         self.create_subscription(Twist, "/cmd_vel", self._on_cmd, 10)
@@ -238,13 +248,15 @@ class RosRobot(Node):
         except ValueError:
             return
         self.target_rx = self.sim_time
+        self.target_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        self.target_wall = time.monotonic()
         if self.first_cmd_t is None:
             self.first_cmd_t = self.sim_time
-        rec_b.add("cmd", {"t": self.sim_time, "stamp": msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
+        rec_b.add("cmd", {"t": self.sim_time, "stamp": self.target_stamp, "wall": self.target_wall,
                           "action": self.target / action_scale})
 
     def _on_body_state(self, msg):
-        rec_b.add("ctrl", {"t": self.sim_time,
+        rec_b.add("ctrl", {"t": self.sim_time, "wall": time.monotonic(),
                            "stamp": msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
                            "est_v_x": msg.linear_velocity.x, "est_v_z": msg.linear_velocity.z,
                            "command": [self.cmd[0], 0.0, self.cmd[1]]})
@@ -346,6 +358,7 @@ def on_physics_step(dt: float):
     """Runs after every physics step (the env calls scene.update once per substep)."""
     global sim_step
     orig_update(dt)
+    wall_hook = time.monotonic()
     sim_step += 1
     t = sim_step * base.physics_dt
     ros.sim_time = t
@@ -358,12 +371,14 @@ def on_physics_step(dt: float):
     quat = imu_b.data.quat_w.torch[0].cpu().numpy()
     wheel_pos = unwrap_b(tb["wheel_pos"])
     ros.publish_step(t, wheel_pos, tb["wheel_vel"], gyro, accel, quat)
+    wall_pub = time.monotonic()
     if args.pace_per_step:
         ahead = t - (time.monotonic() - wall0)
         if ahead > 0:
             time.sleep(ahead)
     for _ in range(6):  # drain queued callbacks (/joint_commands, /body_states, /cmd_vel, services)
         rclpy.spin_once(ros, timeout_sec=0.0)
+    wall_spun = time.monotonic()
     if inproc is not None:
         ros.first_cmd_t = 0.0 if ros.first_cmd_t is None else ros.first_cmd_t
         tgt = inproc.step(sim_step, gyro.astype(float), accel.astype(float), quat.astype(float),
@@ -388,8 +403,11 @@ def on_physics_step(dt: float):
             print(f"[dual] t={t:7.2f}s ROS policy running: released both robots")
     robot_b.set_joint_velocity_target_index(target=target, joint_ids=wid_b)
     robot_b.write_data_to_sim()
+    fresh = inproc is None and released["t"] is not None and t - ros.target_rx <= 0.5
     rec_b.add("phys", {"t": t, **{k: v for k, v in tb.items()}, "wheel_pos_unwrapped": wheel_pos,
-                       "imu_gyro": gyro, "imu_accel": accel})
+                       "imu_gyro": gyro, "imu_accel": accel, "wall_hook": wall_hook, "wall_pub": wall_pub,
+                       "wall_spun": wall_spun, "cmd_stamp": ros.target_stamp if fresh else float("nan"),
+                       "cmd_wall": ros.target_wall if fresh else float("nan")})
 
     # ---- Isaac Lab robot: truth
     ta = truth(robot_a, base_a, wid_a)
@@ -447,16 +465,21 @@ try:
         term = base.command_manager.get_term("base_velocity")
         term.vel_command_b[:, 0] = cmd_lin
         term.vel_command_b[:, 1] = 0.0
-        term.ang_vel_ref[:] = cmd_ang  # heading-hold reference (the command term computes the yaw rate)
-        if not term.cfg.heading_hold:
+        if hasattr(term, "ang_vel_ref"):  # TwipVelocityCommand: heading-hold reference (it computes the yaw rate)
+            term.ang_vel_ref[:] = cmd_ang
+        if not getattr(term.cfg, "heading_hold", False):  # plain UniformVelocityCommand: the yaw rate directly
             term.vel_command_b[:, 2] = cmd_ang
         o = obs["policy"][0].cpu().numpy()
+        wall_ctrl = time.monotonic()
         action = policy.act(o)
+        infer_s = time.monotonic() - wall_ctrl
         g = pva.data.projected_gravity_b.torch[0].cpu().numpy()
         rec_a.add("ctrl", {"t": sim_step * dt, "command": term.vel_command_b[0].cpu().numpy(), "obs": o,
                            "action": action, "est_gravity": g, "est_lean": math.degrees(math.atan2(g[0], -g[2])),
-                           "est_v_x": float(estimator.lin_vel[0, 0])})
+                           "est_v_x": float(estimator.lin_vel[0, 0]), "wall": wall_ctrl, "infer_s": infer_s})
+        wall_env = time.monotonic()
         obs, *_ = env.step(torch.tensor(action, device=base.device, dtype=torch.float32).unsqueeze(0))
+        rec_a.ctrl[-1]["step_s"] = time.monotonic() - wall_env
         if args.realtime and not args.pace_per_step:
             ahead = (sim_step * dt - sim0) - (time.monotonic() - wall0)
             if ahead > 0:

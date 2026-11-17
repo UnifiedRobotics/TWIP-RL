@@ -102,6 +102,15 @@ parser.add_argument(
     default="/cmd_vel",
     help="ROS 2 geometry_msgs/Twist topic to read teleop velocity commands from.",
 )
+parser.add_argument(
+    "--absolute_twist",
+    action="store_true",
+    default=False,
+    help=(
+        "Use the Twist's linear.x / angular.z as m/s and rad/s as given. By default they are stick deflections in"
+        " [-1, 1], scaled onto the env's command ranges (lin_vel_x, ang_vel_z)."
+    ),
+)
 add_launcher_args(parser)
 args_cli, hydra_args = setup_preset_cli(parser)
 
@@ -237,8 +246,9 @@ def main():
 
         # ROS 2 teleop bridge -- subscribes to args_cli.teleop_topic and overrides the
         # base_velocity command each step (see TeleopVelocityCommand for the axis convention).
-        teleop = TeleopVelocityCommand(topic=args_cli.teleop_topic)
-        print(f"[INFO] Teleop bridge listening on: {args_cli.teleop_topic}")
+        teleop = TeleopVelocityCommand(topic=args_cli.teleop_topic, normalized=not args_cli.absolute_twist)
+        mode = "absolute m/s, rad/s" if args_cli.absolute_twist else "normalized [-1, 1] -> command ranges"
+        print(f"[INFO] Teleop bridge listening on: {args_cli.teleop_topic} ({mode})")
 
         # reset environment
         obs, _ = env.reset()
